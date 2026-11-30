@@ -1,6 +1,5 @@
 import { readFile, readdir, mkdir, writeFile } from "node:fs/promises";
 import { resolve, join } from "node:path";
-import { createHash } from "node:crypto";
 import { zipSync, unzipSync } from "fflate";
 import { pathToFileURL } from "node:url";
 
@@ -36,10 +35,7 @@ async function main() {
   const name = `xdzk-recorder-${version}.zip`;
   await writeFile(join(out, name), bytes);
   await writeFile(join(out, "xdzk-recorder-latest.zip"), bytes);
-  const sha = createHash("sha256").update(bytes).digest("hex");
-  await writeFile(join(out, `${name}.sha256`), `${sha}  ${name}\n`);
   console.log(`Built dist/${name} and dist/xdzk-recorder-latest.zip (${bytes.length} bytes, ${files.length} files)`);
-  console.log(`SHA256 ${sha}`);
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) {

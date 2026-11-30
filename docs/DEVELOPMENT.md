@@ -23,7 +23,7 @@ npm run check      # 校验 manifest、权限边界、资源引用、JS 语法�
 npm run typecheck  # 单独运行零构建 TypeScript checkJs 静态类型检查
 npm test           # 运行全部单元测试
 npm run preview    # 使用内置 mock 数据预览弹窗与同步播放器页面
-npm run build      # 生成精简版扩展 ZIP 安装包与 SHA-256 校验值
+npm run build      # 生成精简版扩展 ZIP 安装包
 ```
 
 在浏览器调试时，打开 `chrome://extensions/`（或 `edge://extensions/`），开启开发者模式后直接加载仓库中的 `extension/` 目录；每次修改后点击扩展卡片的「重新加载」即可生效。
@@ -46,4 +46,4 @@ npm run build      # 生成精简版扩展 ZIP 安装包与 SHA-256 校验值
    npm run version:bump -- patch
    ```
 2. 运行 `npm run check && npm test && npm run build` 确认全部通过。
-3. 提交并合入 `main` 分支后，`.github/workflows/release.yml` 会自动创建 tag、按提交分类生成中文更新说明，并发布包含 `xdzk-recorder-<版本号>.zip`、`xdzk-recorder-latest.zip` 与 `.sha256` 附件的 GitHub Release。
+3. 提交并合入 `main` 分支后，`.github/workflows/release.yml` 会自动创建 tag、按提交分类生成中文更新说明，并发布包含 `xdzk-recorder-<版本号>.zip` 与 `xdzk-recorder-latest.zip` 附件的 GitHub Release。

@@ -38,7 +38,6 @@ export function formatReleaseNotes({
   version,
   previousTag = "",
   commits = [],
-  sha256 = "",
   zipName = `xdzk-recorder-${version}.zip`,
   repoUrl = ""
 }) {
@@ -76,15 +75,6 @@ export function formatReleaseNotes({
   sections.push("3. **首次安装**：点击「加载已解压的扩展程序」，选择直接包含 `manifest.json` 的文件夹。");
   sections.push("4. **旧版升级**：用新版解压文件覆盖原目录，在扩展管理页点击该扩展的「重新加载」，并刷新已打开的课程回放页。");
   sections.push("");
-
-  if (sha256) {
-    sections.push("### 校验信息（SHA-256）");
-    sections.push("");
-    sections.push("```text");
-    sections.push(`${sha256.trim()}  ${zipName}`);
-    sections.push("```");
-    sections.push("");
-  }
 
   if (repoUrl && previousTag) {
     sections.push(`**完整变更对比**：${repoUrl.replace(/\/$/, "")}/compare/${previousTag}...v${version}`);
@@ -131,17 +121,11 @@ async function main() {
   const commits = collectCommits(previousTag);
   const zipName = `xdzk-recorder-${version}.zip`;
 
-  let sha256 = "";
-  try {
-    const shaFile = await readFile(join(root, "dist", `${zipName}.sha256`), "utf8");
-    sha256 = shaFile.trim().split(/\s+/)[0] || "";
-  } catch { /* Build may not have run yet. */ }
-
   const server = process.env.GITHUB_SERVER_URL || "https://github.com";
   const repo = process.env.GITHUB_REPOSITORY || "";
   const repoUrl = repo ? `${server}/${repo}` : "";
 
-  const notes = formatReleaseNotes({ version, previousTag, commits, sha256, zipName, repoUrl });
+  const notes = formatReleaseNotes({ version, previousTag, commits, zipName, repoUrl });
   if (outPath) {
     await writeFile(resolve(root, outPath), notes, "utf8");
     console.log(`Generated release notes at ${outPath}`);

@@ -95,13 +95,12 @@ jobs:
           RELEASE_EXISTS: ${{ steps.meta.outputs.release_exists }}
         run: |
           ZIP="dist/xdzk-recorder-${VERSION}.zip"
-          SHA="${ZIP}.sha256"
           LATEST="dist/xdzk-recorder-latest.zip"
           if [ "$RELEASE_EXISTS" = "true" ]; then
             gh release edit "$TAG" --title "$TAG" --notes-file dist/release-notes.md
-            gh release upload "$TAG" "$ZIP" "$SHA" "$LATEST" --clobber
+            gh release upload "$TAG" "$ZIP" "$LATEST" --clobber
           else
-            gh release create "$TAG" "$ZIP" "$SHA" "$LATEST" \
+            gh release create "$TAG" "$ZIP" "$LATEST" \
               --target "$GITHUB_SHA" \
               --title "$TAG" \
               --notes-file dist/release-notes.md

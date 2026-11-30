@@ -24,7 +24,7 @@ test("categorizes conventional commits into features, fixes and other improvemen
   assert.deepEqual(groups.others, ["- generalize README installation guide (`09f2a88`)"]);
 });
 
-test("formats Chinese release notes with grouped changes, checksum and compare link", () => {
+test("formats Chinese release notes with grouped changes and compare link", () => {
   const notes = formatReleaseNotes({
     version: "0.6.0",
     previousTag: "v0.5.2",
@@ -32,14 +32,13 @@ test("formats Chinese release notes with grouped changes, checksum and compare l
       { hash: "1111111", subject: "feat: add continuous playback" },
       { hash: "2222222", subject: "fix: stop pausing after seeking" }
     ],
-    sha256: "abcdef0123456789",
     zipName: "xdzk-recorder-0.6.0.zip",
     repoUrl: "https://github.com/Pais1ey/xdzk-video-extension"
   });
   assert.match(notes, /## 西电智课 · 录播助手 v0\.6\.0/);
   assert.match(notes, /#### 新增功能/);
   assert.match(notes, /#### 问题修复/);
-  assert.match(notes, /abcdef0123456789  xdzk-recorder-0\.6\.0\.zip/);
+  assert.doesNotMatch(notes, /SHA-256/);
   assert.match(notes, /compare\/v0\.5\.2\.\.\.v0\.6\.0/);
 });
 
