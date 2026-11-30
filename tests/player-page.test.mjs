@@ -11,7 +11,7 @@ import { bindTranscript } from "../extension/lib/transcript.js";
 import { computeWatchStatus, resumeTimeFor } from "../extension/lib/watch-progress.js";
 import { buildAudioPref, mediaRole, mergePlayerPrefs, normalizePlayerPrefs, resolveAudioPref, resolveOffsetPref } from "../extension/lib/player-prefs.js";
 import { bindPlaylistPanel } from "../extension/lib/playlist-panel.js";
-import { bindPlayerShortcuts } from "../extension/lib/player-shortcuts.js";
+import { bindPlayerFocusGuard, bindPlayerShortcuts } from "../extension/lib/player-shortcuts.js";
 import { canTriggerAutoRefresh, refreshFailureActions, renderMessageBar } from "../extension/lib/source-recovery.js";
 import { enhanceSelect, enhanceSegmentedSelect } from "../extension/lib/custom-select.js";
 import { snapshot, mediaUrl, createPlayerStub } from "./fixtures.mjs";
@@ -21,7 +21,7 @@ const code = (await readFile(new URL("../extension/player.js", import.meta.url),
 const flush = () => new Promise((done) => setTimeout(done, 15));
 async function page({ labels = ["画面 1", "画面 2"], captionResult = () => ({ ok: false, error: "本次回放没有可用的课程字幕" }), playlistResult, onMessage, prepareMedia } = {}) {
   const dom = new JSDOM(html, { url: "https://extension.test/player.html?id=demo", runScripts: "outside-only" });
-  Object.assign(dom.window, { SyncPlayer, recordingOffset, bindSubtitles, bindPairedSubtitles, resolveCourseSubtitleAnchor, bindPlaybackSpeed, bindTranscript, formatClock, computeWatchStatus, resumeTimeFor, buildAudioPref, mediaRole, mergePlayerPrefs, normalizePlayerPrefs, resolveAudioPref, resolveOffsetPref, bindPlaylistPanel, bindPlayerShortcuts, canTriggerAutoRefresh, refreshFailureActions, renderMessageBar, enhanceSelect, enhanceSegmentedSelect, createLecturePlayer: createPlayerStub });
+  Object.assign(dom.window, { SyncPlayer, recordingOffset, bindSubtitles, bindPairedSubtitles, resolveCourseSubtitleAnchor, bindPlaybackSpeed, bindTranscript, formatClock, computeWatchStatus, resumeTimeFor, buildAudioPref, mediaRole, mergePlayerPrefs, normalizePlayerPrefs, resolveAudioPref, resolveOffsetPref, bindPlaylistPanel, bindPlayerFocusGuard, bindPlayerShortcuts, canTriggerAutoRefresh, refreshFailureActions, renderMessageBar, enhanceSelect, enhanceSegmentedSelect, createLecturePlayer: createPlayerStub });
   let stamp = 1700000000;
   const captionRequests = [];
   dom.window.chrome = { runtime: { async sendMessage(message) {
@@ -961,4 +961,174 @@ test("switching lessons in playlist anchors shared course captions to the classr
   assert.equal(entries.length, 2);
   entries[0].click();
   assert.deepEqual(videos.map((v) => v.currentTime), [20, 10]);
+});
+
+test("pointer clicks on controls return focus to player while preserving keyboard navigation and text input editing", async (t) => {
+  const cues = [
+    { startTime: 10, endTime: 15, text: "索引结构" },
+    { startTime: 25, endTime: 30, text: "B+树查找" }
+  ];
+  const lessons = [
+    { liveId: "101", index: 1, title: "第 1 讲", shortDate: "09-07", timeRange: "08:30–10:05", available: true },
+    { liveId: "102", index: 2, title: "第 2 讲", shortDate: "09-09", timeRange: "08:30–10:05", available: true }
+  ];
+  const { dom, document, videos } = await page({
+    labels: ["教室", "课件"],
+    playlistResult: { ok: true, supported: true, courseKey: "code:CS101", courseTitle: "数据库系统", currentLiveId: "101", lessons, progress: {}, prefs: { autoPlayNext: true } },
+    captionResult: () => ({ ok: true, cues }),
+    prepareMedia(win) {
+      const states = new WeakMap();
+      Object.defineProperty(win.HTMLMediaElement.prototype, "paused", { get() { return states.get(this) ?? true; } });
+      win.HTMLMediaElement.prototype.play = function() { states.set(this, false); return Promise.resolve(); };
+      win.HTMLMediaElement.prototype.pause = function() { states.set(this, true); };
+      const trackMap = new WeakMap();
+      Object.defineProperty(win.HTMLTrackElement.prototype, "track", {
+        get() {
+          if (!trackMap.has(this)) trackMap.set(this, Object.assign(new win.EventTarget(), { cues, activeCues: [], mode: "disabled" }));
+          return trackMap.get(this);
+        }
+      });
+      win.URL.createObjectURL = () => "blob:focus-captions";
+      win.URL.revokeObjectURL = () => {};
+      win.VTTCue = class { constructor(startTime, endTime, text) { Object.assign(this, { startTime, endTime, text }); } };
+      win.HTMLMediaElement.prototype.addTextTrack = () => ({ cues: [], addCue(c) { this.cues.push(c); }, removeCue(c) { this.cues.splice(this.cues.indexOf(c), 1); } });
+    }
+  });
+  t.after(() => close(dom));
+
+  const { Event, MouseEvent, KeyboardEvent } = dom.window;
+  const screens = document.querySelector(".screens");
+  const pointerClick = (el) => {
+    el.dispatchEvent(new MouseEvent("mousedown", { bubbles: true, cancelable: true, detail: 1 }));
+    if (typeof el.focus === "function" && el.matches("button, summary, input, a")) el.focus();
+    el.dispatchEvent(new MouseEvent("mouseup", { bubbles: true, cancelable: true, detail: 1 }));
+    el.dispatchEvent(new MouseEvent("click", { bubbles: true, cancelable: true, detail: 1 }));
+  };
+  const press = (code, key = code, target = document.activeElement || document.body) => {
+    target.dispatchEvent(new KeyboardEvent("keydown", { code, key, bubbles: true, cancelable: true }));
+  };
+
+  videos.forEach((v) => v.querySelector("track")?.dispatchEvent(new Event("load")));
+
+  // Clicking 课程目录 opens it but leaves focus on .screens so Space toggles playback instead of closing the panel.
+  const playlistBtn = document.querySelector("#toggle-playlist");
+  pointerClick(playlistBtn);
+  assert.equal(document.querySelector("#playlist-panel").hidden, false);
+  assert.equal(document.activeElement, screens);
+  press("Space", " ");
+  await flush();
+  assert.equal(document.querySelector("#playlist-panel").hidden, false);
+  assert.equal(document.querySelector("#play").textContent, "暂停");
+
+  // Clicking close button closes playlist and keeps focus on .screens (not back on #toggle-playlist).
+  pointerClick(document.querySelector("#close-playlist"));
+  assert.equal(document.querySelector("#playlist-panel").hidden, true);
+  assert.equal(document.activeElement, screens);
+
+  // Clicking swap, captions, audio radio, auto-next checkbox and timeline all keep focus on .screens.
+  pointerClick(document.querySelector("#swap-views"));
+  assert.equal(document.activeElement, screens);
+  pointerClick(document.querySelector("#toggle-captions"));
+  assert.equal(document.activeElement, screens);
+  const audio1 = document.querySelector('input[name="audio"][value="1"]');
+  audio1.checked = true;
+  pointerClick(audio1);
+  audio1.dispatchEvent(new Event("change", { bubbles: true }));
+  assert.equal(document.activeElement, screens);
+  // ArrowDown still adjusts volume after clicking radio/buttons.
+  press("ArrowDown", "ArrowDown");
+  assert.equal(videos[1].volume, 0.9);
+  const autoNext = document.querySelector("#auto-next");
+  pointerClick(autoNext);
+  autoNext.dispatchEvent(new Event("change", { bubbles: true }));
+  assert.equal(document.activeElement, screens);
+  const timeline = document.querySelector("#timeline");
+  timeline.value = "20";
+  pointerClick(timeline);
+  timeline.dispatchEvent(new Event("change", { bubbles: true }));
+  assert.equal(document.activeElement, screens);
+
+  // Clicking speed trigger and choosing a preset keeps focus on .screens.
+  const speedTrigger = document.querySelector("#speed-control .speed-trigger");
+  pointerClick(speedTrigger);
+  assert.equal(document.querySelector("#speed-control .speed-popover").hidden, false);
+  assert.equal(document.activeElement, screens);
+  pointerClick(document.querySelector('#speed-control .speed-preset[data-rate="1.5"]'));
+  assert.equal(document.querySelector("#speed-control .speed-popover").hidden, true);
+  assert.equal(document.activeElement, screens);
+  assert.deepEqual(videos.map((v) => v.playbackRate), [1.5, 1.5]);
+
+  // Custom speed input accepts focus on click and returns focus to .screens on Enter / Escape.
+  pointerClick(speedTrigger);
+  const speedInput = document.querySelector("#speed-control input");
+  pointerClick(speedInput);
+  assert.equal(document.activeElement, speedInput);
+  speedInput.value = "1.75";
+  press("Enter", "Enter", speedInput);
+  assert.equal(document.querySelector("#speed-control .speed-popover").hidden, true);
+  assert.equal(document.activeElement, screens);
+  assert.deepEqual(videos.map((v) => v.playbackRate), [1.75, 1.75]);
+
+  pointerClick(speedTrigger);
+  pointerClick(speedInput);
+  speedInput.value = "3";
+  press("Escape", "Escape", speedInput);
+  assert.equal(document.querySelector("#speed-control .speed-popover").hidden, true);
+  assert.equal(document.activeElement, screens);
+  assert.deepEqual(videos.map((v) => v.playbackRate), [1.75, 1.75]);
+
+  // Custom dropdown (source select) returns focus to .screens on pointer open, choose and Escape.
+  const source0Ui = document.querySelector("#source-0").closest(".ui-select");
+  const sourceTrigger = source0Ui.querySelector(".ui-select-trigger");
+  pointerClick(sourceTrigger);
+  assert.equal(source0Ui.querySelector(".ui-select-menu").hidden, false);
+  assert.equal(document.activeElement, screens);
+  press("Escape", "Escape", document.body);
+  assert.equal(source0Ui.querySelector(".ui-select-menu").hidden, true);
+  assert.equal(document.activeElement, screens);
+  pointerClick(sourceTrigger);
+  pointerClick(source0Ui.querySelector(".ui-select-option"));
+  assert.equal(source0Ui.querySelector(".ui-select-menu").hidden, true);
+  assert.equal(document.activeElement, screens);
+
+  // Offset input keeps focus on click, applies & returns to .screens on Enter, reverts & returns on Escape.
+  const offsetInput = document.querySelector("#offset");
+  pointerClick(offsetInput);
+  assert.equal(document.activeElement, offsetInput);
+  offsetInput.value = "3";
+  press("Enter", "Enter", offsetInput);
+  assert.equal(document.activeElement, screens);
+  assert.equal(offsetInput.value, "3");
+  pointerClick(offsetInput);
+  offsetInput.value = "9";
+  press("Escape", "Escape", offsetInput);
+  assert.equal(document.activeElement, screens);
+  assert.equal(offsetInput.value, "3");
+
+  // Review panel & cue search: pointer open stays on .screens, search input keeps focus, Escape preserves query and returns to .screens, clicking a cue also returns to .screens.
+  pointerClick(document.querySelector("#toggle-review"));
+  assert.equal(document.querySelector("#review").hidden, false);
+  assert.equal(document.activeElement, screens);
+  const search = document.querySelector("#cue-search");
+  pointerClick(search);
+  assert.equal(document.activeElement, search);
+  search.value = "索引";
+  search.dispatchEvent(new Event("input"));
+  press("Escape", "Escape", search);
+  assert.equal(document.activeElement, screens);
+  assert.equal(search.value, "索引");
+
+  pointerClick(search);
+  assert.equal(document.activeElement, search);
+  pointerClick(document.querySelector("#cue-list button"));
+  assert.equal(document.activeElement, screens);
+
+  // Keyboard activation preserves accessibility focus movement for side panels.
+  press("Tab", "Tab", document.body);
+  playlistBtn.focus();
+  playlistBtn.click();
+  assert.equal(document.querySelector("#playlist-panel").hidden, false);
+  assert.equal(document.activeElement, document.querySelector('#playlist-panel .ui-segmented-btn[aria-checked="true"]'));
+  document.querySelector("#close-playlist").click();
+  assert.equal(document.activeElement, playlistBtn);
 });

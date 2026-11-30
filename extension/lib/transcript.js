@@ -2,7 +2,12 @@ import { formatClock } from "./media.js";
 
 // The browser parses both course and imported captions. Use those same native
 // cues for text, timing and highlighting, including overlapping cues.
-export function bindTranscript(panel, seekToCue) {
+/**
+ * @param {HTMLElement} panel
+ * @param {(seconds: number) => void} seekToCue
+ * @param {{ onReleaseFocus?: () => void }} [options]
+ */
+export function bindTranscript(panel, seekToCue, { onReleaseFocus = undefined } = {}) {
   const doc = panel.ownerDocument;
   const find = (selector) => panel.querySelector(selector);
   const search = find("#cue-search");
@@ -90,6 +95,13 @@ export function bindTranscript(panel, seekToCue) {
     highlight();
   }
   search.addEventListener("input", filter);
+  search.addEventListener("keydown", (event) => {
+    if (event.key === "Escape") {
+      event.preventDefault();
+      search.blur();
+      onReleaseFocus?.();
+    }
+  });
   follow.addEventListener("change", followCurrent);
   list.addEventListener("click", (event) => {
     const button = event.target.closest("button[data-start]");

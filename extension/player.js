@@ -8,7 +8,7 @@ import { formatClock } from "./lib/media.js";
 import { resumeTimeFor } from "./lib/watch-progress.js";
 import { buildAudioPref, mediaRole, mergePlayerPrefs, normalizePlayerPrefs, resolveAudioPref, resolveOffsetPref } from "./lib/player-prefs.js";
 import { bindPlaylistPanel } from "./lib/playlist-panel.js";
-import { bindPlayerShortcuts } from "./lib/player-shortcuts.js";
+import { bindPlayerFocusGuard, bindPlayerShortcuts } from "./lib/player-shortcuts.js";
 import { canTriggerAutoRefresh, refreshFailureActions, renderMessageBar } from "./lib/source-recovery.js";
 import { enhanceSelect, enhanceSegmentedSelect } from "./lib/custom-select.js";
 
@@ -117,6 +117,9 @@ function updateSideLayout() {
   layout.classList.toggle("panel-open", reviewOpen || playlistOpen);
 }
 
+const focusGuard = bindPlayerFocusGuard(document);
+const focusOptions = { onReleaseFocus: focusGuard.focusPlayer, isPointerEvent: focusGuard.isPointerEvent };
+
 const playlist = bindPlaylistPanel(document, {
   onSelectLesson(liveId) {
     if (liveId === currentLiveId) {
@@ -128,31 +131,32 @@ const playlist = bindPlaylistPanel(document, {
   onToggleWatched(liveId) { void toggleLessonWatched(liveId); },
   onRefresh() { void loadPlaylist({ showErrors: true }); },
   onAutoNextChange(enabled) { savePlayerPrefs({ autoPlayNext: enabled }); },
-  onOpenReview() { showReview(true); },
-  onLayoutChange: updateSideLayout
+  onOpenReview(options) { showReview(true, options); },
+  onLayoutChange: updateSideLayout,
+  isPointerEvent: focusGuard.isPointerEvent
 });
 
 const speedControl = bindPlaybackSpeed($("speed-control"), (value) => {
   savedRate = value;
   engine?.setRate(value);
   savePlayerPrefs({ rate: value });
-});
+}, focusOptions);
 
 const transcript = bindTranscript($("review"), (seconds) => {
   playlist.cancelCountdown();
   if (engine?.range()) engine.seek(seconds - (reviewClock === 1 ? engine.offset : 0));
-});
+}, { onReleaseFocus: focusGuard.focusPlayer });
 
 const subtitles = videos.map((video, index) => bindSubtitles($("subtitles-" + index), video, async (key) => {
   const result = await chrome.runtime.sendMessage({ type: "GET_SUBTITLES", id, key });
   if (!result?.ok) throw new Error(result?.error || "读取课程字幕失败，请重试。");
   return result;
-}, () => refreshCaptions()));
+}, () => refreshCaptions(), focusOptions));
 const updateCaptionPair = bindPairedSubtitles(videos, subtitles);
 document.querySelectorAll('.subtitle-mode option[value="off"]').forEach((option) => { option.textContent = "跟随另一路"; });
 const sourceSelectUis = [
-  enhanceSelect(/** @type {HTMLSelectElement} */ ($("source-0")), { placement: "top" }),
-  enhanceSelect(/** @type {HTMLSelectElement} */ ($("source-1")), { placement: "top" })
+  enhanceSelect(/** @type {HTMLSelectElement} */ ($("source-0")), { placement: "top", ...focusOptions }),
+  enhanceSelect(/** @type {HTMLSelectElement} */ ($("source-1")), { placement: "top", ...focusOptions })
 ];
 const reviewSourceUi = enhanceSegmentedSelect(/** @type {HTMLSelectElement} */ ($("review-source")));
 
@@ -235,7 +239,7 @@ function selectReview(index) {
   refreshCaptions();
 }
 
-function showReview(open) {
+function showReview(open, { focus = true } = {}) {
   if (open && !$("playlist-panel").hidden) {
     $("playlist-panel").hidden = true;
     $("toggle-playlist").setAttribute("aria-expanded", "false");
@@ -246,9 +250,9 @@ function showReview(open) {
   if (open) {
     selectReview(openedReview ? reviewIndex : primary);
     openedReview = true;
-    reviewSourceUi.focus();
+    if (focus) reviewSourceUi.focus();
     transcript.followCurrent();
-  } else {
+  } else if (focus) {
     $("toggle-review").focus();
   }
 }
@@ -465,7 +469,7 @@ function loadPair({ preserve = false, resumeAt = 0, relativeToRange = false, aut
     players[1]?.reset();
     if (!valid) {
       refreshCaptions();
-      if (!$("review").hidden) showReview(false);
+      if (!$("review").hidden) showReview(false, { focus: false });
       players[0]?.reset();
       stateChanged({ time: 0, range: null, playing: false, rate: savedRate });
       message("没有可用的视频源。");
@@ -509,7 +513,7 @@ function loadPair({ preserve = false, resumeAt = 0, relativeToRange = false, aut
   changingSources = false;
   if (!valid) {
     refreshCaptions();
-    if (!$("review").hidden) showReview(false);
+    if (!$("review").hidden) showReview(false, { focus: false });
     players.forEach((player) => player.reset());
     stateChanged({ time: 0, range: null, playing: false, rate: savedRate });
     message("请选择两路不同的画面。");
@@ -715,14 +719,29 @@ timelineInput.addEventListener("input", () => {
   syncTimelineTrack(val, Number(timelineInput.min), Number(timelineInput.max));
 });
 timelineInput.addEventListener("change", () => { editingTimeline = false; playlist.cancelCountdown(); engine?.seek(Number(timelineInput.value)); });
-timelineInput.addEventListener("blur", () => { if (editingTimeline) { editingTimeline = false; engine?.seek(Number(timelineInput.value)); } });
+timelineInput.addEventListener("blur", () => { if (editingTimeline) { editingTimeline = false; playlist.cancelCountdown(); engine?.seek(Number(timelineInput.value)); } });
 const offsetInput = /** @type {HTMLInputElement} */ ($("offset"));
-offsetInput.addEventListener("change", () => {
-  if (!offsetInput.checkValidity()) return;
+function applyOffsetInput() {
+  if (!offsetInput.checkValidity()) return false;
   const value = Number(offsetInput.value);
+  if (userTouchedOffset && engine && engine.offset === value) return true;
   userTouchedOffset = true;
   engine?.setOffset(value);
   if (courseKey) savePlayerPrefs({ courseKey, offset: value });
+  return true;
+}
+offsetInput.addEventListener("change", applyOffsetInput);
+offsetInput.addEventListener("keydown", (event) => {
+  if (event.key === "Enter") {
+    if (!offsetInput.reportValidity()) return;
+    event.preventDefault();
+    applyOffsetInput();
+    focusGuard.focusPlayer();
+  } else if (event.key === "Escape") {
+    event.preventDefault();
+    if (engine) offsetInput.value = String(engine.offset);
+    focusGuard.focusPlayer();
+  }
 });
 $("reset-offset")?.addEventListener("click", () => {
   const pair = selectedPair();
@@ -753,13 +772,13 @@ videos.forEach((video, index) => {
 for (let index = 0; index < 2; index++) $("source-" + index).addEventListener("change", () => loadPair());
 $("refresh").addEventListener("click", () => { void load({ refresh: true }); });
 $("swap-views").addEventListener("click", () => setPrimary(1 - primary));
-$("toggle-review").addEventListener("click", () => showReview($("review").hidden));
+$("toggle-review").addEventListener("click", (event) => showReview($("review").hidden, { focus: !focusGuard.isPointerEvent(event) }));
 $("toggle-captions").addEventListener("click", () => {
   captionsEnabled = !captionsEnabled;
   refreshCaptions();
   savePlayerPrefs({ captionsEnabled });
 });
-$("close-review").addEventListener("click", () => showReview(false));
+$("close-review").addEventListener("click", (event) => showReview(false, { focus: !focusGuard.isPointerEvent(event) }));
 $("review-source").addEventListener("change", () => selectReview(Number(/** @type {HTMLSelectElement} */ ($("review-source")).value)));
 
 const unbindShortcuts = bindPlayerShortcuts(document, {
@@ -789,6 +808,7 @@ document.addEventListener("visibilitychange", handleVisibilityChange);
 window.addEventListener("pagehide", () => {
   document.removeEventListener("visibilitychange", handleVisibilityChange);
   unbindShortcuts();
+  focusGuard.destroy();
   playlist.destroy();
   speedControl.destroy();
   sourceSelectUis.forEach((ui) => ui.destroy());

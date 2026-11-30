@@ -8,9 +8,9 @@ let nextUiId = 0;
  * Progressively enhances a native <select> with a themed floating dropdown while
  * keeping the underlying <select> value, options and change events in sync.
  * @param {HTMLSelectElement} select
- * @param {{ align?: "left" | "right", placement?: "auto" | "top" | "bottom" }} [options]
+ * @param {{ align?: "left" | "right", placement?: "auto" | "top" | "bottom", onReleaseFocus?: () => void, isPointerEvent?: (event: Event) => boolean }} [options]
  */
-export function enhanceSelect(select, { align = "left", placement = "auto" } = {}) {
+export function enhanceSelect(select, { align = "left", placement = "auto", onReleaseFocus = undefined, isPointerEvent = undefined } = {}) {
   const doc = select.ownerDocument;
   const win = doc.defaultView;
   const root = doc.createElement("div");
@@ -46,9 +46,12 @@ export function enhanceSelect(select, { align = "left", placement = "auto" } = {
   root.append(select, trigger, menu);
 
   let isOpen = false;
+  let openedByKeyboard = false;
   let activeIndex = -1;
   /** @type {HTMLButtonElement[]} */
   let optionButtons = [];
+
+  const fromPointer = (event) => (isPointerEvent ? isPointerEvent(event) : event.detail > 0);
 
   function visibleOptions() {
     return Array.from(select.options).filter((opt) => !opt.hidden);
@@ -91,7 +94,9 @@ export function enhanceSelect(select, { align = "left", placement = "auto" } = {
       btn.addEventListener("click", (event) => {
         event.preventDefault();
         event.stopPropagation();
-        choose(opt.value);
+        const byPointer = fromPointer(event);
+        choose(opt.value, { restoreFocus: !byPointer });
+        if (byPointer) onReleaseFocus?.();
       });
       frag.append(btn);
       return btn;
@@ -102,10 +107,10 @@ export function enhanceSelect(select, { align = "left", placement = "auto" } = {
     if (isOpen && optionButtons.length) highlight(activeIndex);
   }
 
-  function choose(value) {
+  function choose(value, { restoreFocus = true } = {}) {
     const changed = select.value !== value;
     select.value = value;
-    close(true);
+    close(restoreFocus);
     sync();
     if (changed) select.dispatchEvent(new (win?.Event || Event)("change", { bubbles: true }));
   }
@@ -122,13 +127,14 @@ export function enhanceSelect(select, { align = "left", placement = "auto" } = {
     root.dataset.placement = viewHeight > 0 && spaceBelow < 210 && spaceAbove > spaceBelow ? "top" : "bottom";
   }
 
-  function open() {
+  function open(byKeyboard = false) {
     if (isOpen || trigger.disabled) return;
     sync();
     if (!optionButtons.length) return;
     doc.dispatchEvent(new (win?.CustomEvent || CustomEvent)(POPOVER_OPEN_EVENT, { detail: root }));
     updatePlacement();
     isOpen = true;
+    openedByKeyboard = byKeyboard;
     root.dataset.open = "true";
     trigger.setAttribute("aria-expanded", "true");
     menu.hidden = false;
@@ -139,6 +145,7 @@ export function enhanceSelect(select, { align = "left", placement = "auto" } = {
   function close(restoreFocus = false) {
     if (!isOpen) return;
     isOpen = false;
+    openedByKeyboard = false;
     root.dataset.open = "false";
     trigger.setAttribute("aria-expanded", "false");
     menu.hidden = true;
@@ -148,18 +155,20 @@ export function enhanceSelect(select, { align = "left", placement = "auto" } = {
   trigger.addEventListener("click", (event) => {
     event.preventDefault();
     event.stopPropagation();
+    const byPointer = fromPointer(event);
     if (isOpen) close(false);
-    else open();
+    else open(!byPointer);
+    if (byPointer) onReleaseFocus?.();
   });
 
   trigger.addEventListener("keydown", (event) => {
     if (event.key === "ArrowDown") {
       event.preventDefault();
-      if (!isOpen) open();
+      if (!isOpen) open(true);
       else highlight(activeIndex + 1);
     } else if (event.key === "ArrowUp") {
       event.preventDefault();
-      if (!isOpen) open();
+      if (!isOpen) open(true);
       else highlight(activeIndex - 1);
     } else if (event.key === "Home" && isOpen) {
       event.preventDefault();
@@ -170,7 +179,7 @@ export function enhanceSelect(select, { align = "left", placement = "auto" } = {
     } else if ((event.key === "Enter" || event.key === " ") && isOpen) {
       event.preventDefault();
       const target = optionButtons[activeIndex];
-      if (target && !target.disabled) choose(target.dataset.value || "");
+      if (target && !target.disabled) choose(target.dataset.value || "", { restoreFocus: true });
     } else if (event.key === "Escape" && isOpen) {
       event.preventDefault();
       close(true);
@@ -184,7 +193,12 @@ export function enhanceSelect(select, { align = "left", placement = "auto" } = {
     if (isOpen && /** @type {CustomEvent} */ (event).detail !== root) close(false);
   };
   const onKeyDownDoc = (event) => {
-    if (isOpen && event.key === "Escape") { event.preventDefault(); close(true); }
+    if (isOpen && event.key === "Escape") {
+      event.preventDefault();
+      const shouldRestore = openedByKeyboard;
+      close(shouldRestore);
+      if (!shouldRestore) onReleaseFocus?.();
+    }
   };
 
   doc.addEventListener("pointerdown", onOutsidePointer);

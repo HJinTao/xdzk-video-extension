@@ -1,9 +1,141 @@
+const TEXT_INPUT_TYPES = new Set(["text", "search", "number", "email", "password", "tel", "url"]);
+const MODIFIER_KEYS = new Set(["Shift", "Control", "Alt", "Meta"]);
+const NON_TEXT_CONTROL_SELECTOR = [
+  "button",
+  "summary",
+  "a",
+  "label",
+  'input[type="radio"]',
+  'input[type="checkbox"]',
+  'input[type="range"]',
+  'input[type="button"]',
+  '[role="button"]',
+  '[role="option"]',
+  '[role="radio"]',
+  '[role="combobox"]',
+  ".art-video-player"
+].join(", ");
+
 export function isEditableTarget(target) {
   const ElementCtor = target?.ownerDocument?.defaultView?.Element || globalThis.Element;
   if (!ElementCtor || !(target instanceof ElementCtor)) return false;
   if (target.isContentEditable) return true;
   if (target.matches("textarea, select")) return true;
   return target.matches("input") && target.id !== "timeline";
+}
+
+function isDirectTextInput(node) {
+  if (!node) return false;
+  if (node.isContentEditable) return true;
+  if (node.matches("textarea")) return true;
+  if (!node.matches("input")) return false;
+  const type = (node.getAttribute("type") || "text").toLowerCase();
+  return TEXT_INPUT_TYPES.has(type);
+}
+
+export function isTextInputTarget(target) {
+  const ElementCtor = target?.ownerDocument?.defaultView?.Element || globalThis.Element;
+  if (!ElementCtor || !(target instanceof ElementCtor)) return false;
+  if (isDirectTextInput(target)) return true;
+  if (target.closest?.("button")) return false;
+  const label = /** @type {HTMLLabelElement | null} */ (target.closest?.("label"));
+  return Boolean(label?.control && isDirectTextInput(label.control));
+}
+
+export function focusPlayer(doc) {
+  const active = /** @type {HTMLElement | null} */ (doc.activeElement);
+  const fs = doc.fullscreenElement;
+  const target = /** @type {HTMLElement | null} */ (doc.querySelector(".screens"));
+  if (target && (!fs || fs.contains(target)) && typeof target.focus === "function") {
+    target.focus({ preventScroll: true });
+    return;
+  }
+  if (active && active !== doc.body && typeof active.blur === "function") active.blur();
+}
+
+export function bindPlayerFocusGuard(doc) {
+  const ElementCtor = doc.defaultView?.Element || globalThis.Element;
+  let pointerActive = false;
+  let lastPointerAt = 0;
+  let downOnNonTextControl = false;
+  let releaseTimer = null;
+
+  const isControl = (node) => Boolean(
+    ElementCtor && node instanceof ElementCtor && !isTextInputTarget(node) && node.closest(NON_TEXT_CONTROL_SELECTOR)
+  );
+
+  const isPointerEvent = (event) => {
+    if (event && typeof event.detail === "number" && event.detail > 0) return true;
+    return pointerActive && Date.now() - lastPointerAt < 1000;
+  };
+
+  const onPointerDown = (event) => {
+    pointerActive = true;
+    lastPointerAt = Date.now();
+    downOnNonTextControl = isControl(event.target);
+  };
+
+  const onKeyDown = (event) => {
+    if (!MODIFIER_KEYS.has(event.key)) {
+      pointerActive = false;
+      downOnNonTextControl = false;
+    }
+  };
+
+  const onClick = (event) => {
+    if (!isPointerEvent(event)) return;
+    if (isTextInputTarget(event.target)) return;
+    if (isControl(event.target) || isControl(doc.activeElement)) {
+      focusPlayer(doc);
+    }
+  };
+
+  const onChange = (event) => {
+    if (!pointerActive) return;
+    if (isTextInputTarget(event.target)) return;
+    const target = event.target;
+    if (ElementCtor && target instanceof ElementCtor && target.matches('input[type="radio"], input[type="checkbox"], input[type="range"]')) {
+      focusPlayer(doc);
+    }
+  };
+
+  const onPointerUp = () => {
+    if (!downOnNonTextControl) return;
+    downOnNonTextControl = false;
+    lastPointerAt = Date.now();
+    if (releaseTimer) clearTimeout(releaseTimer);
+    releaseTimer = setTimeout(() => {
+      releaseTimer = null;
+      if (!pointerActive) return;
+      if (isControl(doc.activeElement)) focusPlayer(doc);
+    }, 0);
+  };
+
+  doc.addEventListener("pointerdown", onPointerDown, true);
+  doc.addEventListener("mousedown", onPointerDown, true);
+  doc.addEventListener("keydown", onKeyDown, true);
+  doc.addEventListener("click", onClick);
+  doc.addEventListener("change", onChange);
+  doc.addEventListener("pointerup", onPointerUp, true);
+  doc.addEventListener("mouseup", onPointerUp, true);
+
+  return {
+    isPointerEvent,
+    focusPlayer: () => focusPlayer(doc),
+    destroy() {
+      if (releaseTimer) {
+        clearTimeout(releaseTimer);
+        releaseTimer = null;
+      }
+      doc.removeEventListener("pointerdown", onPointerDown, true);
+      doc.removeEventListener("mousedown", onPointerDown, true);
+      doc.removeEventListener("keydown", onKeyDown, true);
+      doc.removeEventListener("click", onClick);
+      doc.removeEventListener("change", onChange);
+      doc.removeEventListener("pointerup", onPointerUp, true);
+      doc.removeEventListener("mouseup", onPointerUp, true);
+    }
+  };
 }
 
 export function bindPlayerShortcuts(doc, { getEngine, onTogglePlayback, onSeekDelta, onVolumeDelta }) {

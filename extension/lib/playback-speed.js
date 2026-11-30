@@ -8,8 +8,9 @@ let nextSpeedId = 0;
 /**
  * @param {HTMLElement} panel
  * @param {(rate: number) => void} changeRate
+ * @param {{ onReleaseFocus?: () => void, isPointerEvent?: (event: Event) => boolean }} [options]
  */
-export function bindPlaybackSpeed(panel, changeRate) {
+export function bindPlaybackSpeed(panel, changeRate, { onReleaseFocus = undefined, isPointerEvent = undefined } = {}) {
   const doc = panel.ownerDocument;
   const win = doc.defaultView;
   const popoverId = `speed-popover-${++nextSpeedId}`;
@@ -52,6 +53,9 @@ export function bindPlaybackSpeed(panel, changeRate) {
   /** @type {HTMLOptionElement | undefined} */
   let custom;
   let isOpen = false;
+  let openedByKeyboard = false;
+
+  const fromPointer = (event) => (isPointerEvent ? isPointerEvent(event) : event.detail > 0);
 
   function option(rate) {
     const item = doc.createElement("option");
@@ -69,15 +73,17 @@ export function bindPlaybackSpeed(panel, changeRate) {
     btn.setAttribute("aria-selected", "false");
     btn.dataset.rate = String(rate);
     btn.textContent = `${rate}×`;
-    btn.addEventListener("click", () => {
+    btn.addEventListener("click", (event) => {
+      const byPointer = fromPointer(event);
       apply(rate);
-      close(true);
+      close(!byPointer);
+      if (byPointer) onReleaseFocus?.();
     });
     return btn;
   });
   presetsBox.replaceChildren(...presetButtons);
 
-  function open() {
+  function open(byKeyboard = false) {
     if (isOpen) return;
     doc.dispatchEvent(new (win?.CustomEvent || CustomEvent)(POPOVER_OPEN_EVENT, { detail: stepper }));
     const rect = trigger.getBoundingClientRect();
@@ -85,6 +91,7 @@ export function bindPlaybackSpeed(panel, changeRate) {
     const spaceBelow = viewHeight - rect.bottom;
     stepper.dataset.placement = viewHeight > 0 && spaceBelow < 220 && rect.top > spaceBelow ? "top" : "bottom";
     isOpen = true;
+    openedByKeyboard = byKeyboard;
     stepper.dataset.open = "true";
     trigger.setAttribute("aria-expanded", "true");
     popover.hidden = false;
@@ -93,6 +100,7 @@ export function bindPlaybackSpeed(panel, changeRate) {
   function close(restoreFocus = false) {
     if (!isOpen) return;
     isOpen = false;
+    openedByKeyboard = false;
     stepper.dataset.open = "false";
     trigger.setAttribute("aria-expanded", "false");
     popover.hidden = true;
@@ -127,8 +135,10 @@ export function bindPlaybackSpeed(panel, changeRate) {
   trigger.addEventListener("click", (event) => {
     event.preventDefault();
     event.stopPropagation();
+    const byPointer = fromPointer(event);
     if (isOpen) close(false);
-    else open();
+    else open(!byPointer);
+    if (byPointer) onReleaseFocus?.();
   });
   input.addEventListener("change", () => { if (input.reportValidity()) apply(input.valueAsNumber); });
   input.addEventListener("keydown", (event) => {
@@ -136,7 +146,23 @@ export function bindPlaybackSpeed(panel, changeRate) {
       event.preventDefault();
       apply(input.valueAsNumber);
       input.blur();
-      close(true);
+      if (onReleaseFocus) {
+        close(false);
+        onReleaseFocus();
+      } else {
+        close(true);
+      }
+    } else if (event.key === "Escape") {
+      event.preventDefault();
+      event.stopPropagation();
+      input.value = String(current);
+      input.blur();
+      if (onReleaseFocus) {
+        close(false);
+        onReleaseFocus();
+      } else {
+        close(true);
+      }
     }
   });
   input.addEventListener("blur", () => { input.value = String(current); });
@@ -148,7 +174,12 @@ export function bindPlaybackSpeed(panel, changeRate) {
     if (isOpen && /** @type {CustomEvent} */ (event).detail !== stepper) close(false);
   };
   const onKeyDown = (event) => {
-    if (isOpen && event.key === "Escape") { event.preventDefault(); close(true); }
+    if (isOpen && event.key === "Escape") {
+      event.preventDefault();
+      const shouldRestore = openedByKeyboard;
+      close(shouldRestore);
+      if (!shouldRestore) onReleaseFocus?.();
+    }
   };
   doc.addEventListener("pointerdown", onOutsidePointer);
   doc.addEventListener(POPOVER_OPEN_EVENT, onOtherPopover);

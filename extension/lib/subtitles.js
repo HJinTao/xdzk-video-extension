@@ -26,15 +26,16 @@ export function toWebVtt({ text, cues } = {}) {
  * @param {HTMLVideoElement} video
  * @param {(key: string) => Promise<any>} readCourse
  * @param {(track: TextTrack | null) => void} [onTrackChange]
+ * @param {{ onReleaseFocus?: () => void, isPointerEvent?: (event: Event) => boolean }} [options]
  */
-export function bindSubtitles(container, video, readCourse, onTrackChange = () => {}) {
+export function bindSubtitles(container, video, readCourse, onTrackChange = () => {}, { onReleaseFocus = undefined, isPointerEvent = undefined } = {}) {
   const doc = container.ownerDocument;
   const view = doc.defaultView;
   container.innerHTML = `<label>字幕 <select class="subtitle-mode"><option value="off">关闭</option><option value="course">课程字幕</option></select></label>
     <button type="button" class="subtitle-import">导入字幕</button><input type="file" accept=".srt,.vtt" hidden>
     <small class="subtitle-status" role="status" hidden></small>`;
   const select = /** @type {HTMLSelectElement} */ (container.querySelector("select"));
-  const selectUi = enhanceSelect(select);
+  const selectUi = enhanceSelect(select, { onReleaseFocus, isPointerEvent });
   const input = /** @type {HTMLInputElement} */ (container.querySelector("input"));
   const status = /** @type {HTMLElement} */ (container.querySelector("small"));
   let key = "";

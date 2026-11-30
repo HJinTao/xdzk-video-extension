@@ -63,6 +63,7 @@ main :where(button, select):hover:enabled, summary:hover {
   display: grid; grid-template-columns: minmax(0, 2.35fr) minmax(0, 1fr);
   grid-template-areas: "primary secondary"; align-items: start; gap: 14px;
 }
+.screens:focus { outline: none; }
 .screens[data-mode="single"] {
   grid-template-columns: minmax(0, 1fr);
   grid-template-areas: "primary";

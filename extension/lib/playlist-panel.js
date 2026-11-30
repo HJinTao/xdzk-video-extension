@@ -21,7 +21,8 @@ export function bindPlaylistPanel(doc, {
   onRefresh,
   onAutoNextChange,
   onOpenReview,
-  onLayoutChange
+  onLayoutChange,
+  isPointerEvent = undefined
 }) {
   const $ = (id) => doc.getElementById(id);
   const filterSelect = /** @type {HTMLSelectElement} */ ($("playlist-filter"));
@@ -233,10 +234,11 @@ export function bindPlaylistPanel(doc, {
     if (!autoPlayNext) cancelCountdown();
     onAutoNextChange(autoPlayNext);
   });
-  $("toggle-playlist").addEventListener("click", () => show($("playlist-panel").hidden));
-  $("close-playlist").addEventListener("click", () => show(false));
-  doc.querySelectorAll(".side-tab-review").forEach((button) => button.addEventListener("click", () => onOpenReview()));
-  doc.querySelectorAll(".side-tab-playlist").forEach((button) => button.addEventListener("click", () => show(true)));
+  const shouldMoveFocus = (event) => !(isPointerEvent ? isPointerEvent(event) : event.detail > 0);
+  $("toggle-playlist").addEventListener("click", (event) => show($("playlist-panel").hidden, { focus: shouldMoveFocus(event) }));
+  $("close-playlist").addEventListener("click", (event) => show(false, { focus: shouldMoveFocus(event) }));
+  doc.querySelectorAll(".side-tab-review").forEach((button) => button.addEventListener("click", (event) => onOpenReview({ focus: shouldMoveFocus(event) })));
+  doc.querySelectorAll(".side-tab-playlist").forEach((button) => button.addEventListener("click", (event) => show(true, { focus: shouldMoveFocus(event) })));
   $("refresh-playlist").addEventListener("click", () => onRefresh());
   $("playlist-filter").addEventListener("change", () => {
     filter = /** @type {HTMLSelectElement} */ ($("playlist-filter")).value;
