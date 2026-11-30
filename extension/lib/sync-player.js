@@ -10,6 +10,7 @@ function isBufferedSeek(video) {
 }
 
 export const SLEEP_GAP_MS = 15_000;
+const END_EPSILON = 0.06;
 
 export class SyncPlayer {
   /**
@@ -28,6 +29,7 @@ export class SyncPlayer {
     this.lastTickAt = Date.now();
     this.rate = 1;
     this.leader = 0;
+    this.leaderHandedOff = false;
     this.wantPlaying = false;
     this.buffering = new Set();
     /** @type {Array<{ seek?: number, playing?: boolean, rate?: number }>} */
@@ -52,11 +54,15 @@ export class SyncPlayer {
       // from the last commanded state is a new native play or pause.
       this.listen(video, "play", () => {
         if (video.paused || this.expected[index].playing === true) return;
-        this.leader = this.audio >= 0 ? this.audio : index;
+        const current = this.time();
+        this.leader = this.audio >= 0 && this.isActiveAt(this.audio, current) ? this.audio : index;
+        this.leaderHandedOff = false;
         void this.play();
       });
       this.listen(video, "pause", () => {
         if (!video.paused || this.expected[index].playing === false) return;
+        // Chromium dispatches pause immediately before ended when a stream reaches EOF.
+        if (this.isAtOwnEnd(index)) return;
         this.pause();
       });
       this.listen(video, "ratechange", () => {
@@ -67,7 +73,7 @@ export class SyncPlayer {
       });
       this.listen(video, "waiting", () => {
         // Chromium also sends waiting while it decodes an already buffered seek.
-        if (!this.wantPlaying || video.readyState >= 3 || isBufferedSeek(video) || this.shouldIgnorePeerWait(index)) return;
+        if (!this.wantPlaying || video.readyState >= 3 || isBufferedSeek(video) || !this.isActiveAt(index) || this.shouldIgnorePeerWait(index)) return;
         this.buffering.add(index);
         this.generation += 1;
         this.holdReadyPeers();
@@ -79,6 +85,16 @@ export class SyncPlayer {
       this.listen(video, "loadedmetadata", () => { this.seek(this.time()); this.emit(); });
       this.listen(video, "durationchange", () => this.emit());
       this.listen(video, "ended", () => {
+        if (this.videos.length === 2) {
+          const peer = 1 - index;
+          const peerActive = !this.isAtOwnEnd(peer) && this.isActiveAt(peer, this.timelineTimeFor(peer));
+          if (peerActive) {
+            this.holdEndedVideo(index, peer);
+            if (this.wantPlaying) this.resumeIfReady();
+            this.emit();
+            return;
+          }
+        }
         if (this.wantPlaying) this.finish();
         else { this.pause(); this.emit(); }
       });
@@ -105,6 +121,58 @@ export class SyncPlayer {
     this.listeners.push(() => target.removeEventListener(event, callback));
   }
 
+  targetTimeFor(index, timelineTime) {
+    return timelineTime + (index === 1 ? this.offset : 0);
+  }
+
+  timelineTimeFor(index) {
+    const video = this.videos[index];
+    return Math.max(0, (video?.currentTime || 0) - (index === 1 ? this.offset : 0));
+  }
+
+  isAtOwnEnd(index) {
+    const video = this.videos[index];
+    if (!video) return true;
+    if (video.ended) return true;
+    const duration = video.duration;
+    return Number.isFinite(duration) && duration > 0 && (video.currentTime || 0) >= duration - END_EPSILON;
+  }
+
+  isActiveAt(index, timelineTime = this.time()) {
+    const video = this.videos[index];
+    if (!video) return false;
+    const duration = video.duration;
+    if (!Number.isFinite(duration) || duration <= 0) return true;
+    return this.targetTimeFor(index, timelineTime) < duration - END_EPSILON;
+  }
+
+  selectLeaderFor(timelineTime) {
+    if (this.videos.length < 2) {
+      this.leader = 0;
+      this.leaderHandedOff = false;
+      return 0;
+    }
+    const current = this.leader < this.videos.length ? this.leader : 0;
+    const peer = 1 - current;
+    if (!this.isActiveAt(current, timelineTime) && this.isActiveAt(peer, timelineTime)) {
+      this.leader = peer;
+      this.leaderHandedOff = true;
+      this.setElementRate(peer, this.rate);
+      return peer;
+    }
+    return current;
+  }
+
+  holdEndedVideo(endedIndex, activePeer) {
+    this.buffering.delete(endedIndex);
+    this.pauseElement(endedIndex);
+    if (this.leader === endedIndex) {
+      this.leader = activePeer;
+      this.leaderHandedOff = true;
+      this.setElementRate(activePeer, this.rate);
+    }
+  }
+
   range() {
     if (this.videos.length === 1) {
       const duration = this.videos[0].duration;
@@ -113,13 +181,15 @@ export class SyncPlayer {
     const [first, second] = this.videos.map((video) => video.duration);
     if (![first, second].every((duration) => Number.isFinite(duration) && duration > 0)) return null;
     const start = Math.max(0, -this.offset);
-    const end = Math.min(first, second - this.offset);
-    return end > start ? { start, end } : null;
+    const overlapEnd = Math.min(first, second - this.offset);
+    if (overlapEnd <= start) return null;
+    const end = Math.max(first, second - this.offset);
+    return { start, end };
   }
 
   time() {
     const leader = this.leader < this.videos.length ? this.leader : 0;
-    return Math.max(0, (this.videos[leader].currentTime || 0) - (leader === 1 ? this.offset : 0));
+    return this.timelineTimeFor(leader);
   }
 
   setTime(index, value, { force = false } = {}) {
@@ -152,14 +222,26 @@ export class SyncPlayer {
   seek(value) {
     const range = this.range();
     const time = range ? Math.max(range.start, Math.min(value, range.end)) : Math.max(0, value);
-    this.videos.forEach((_, index) => this.setTime(index, time + (index === 1 ? this.offset : 0)));
+    if (this.videos.length === 2 && this.leaderHandedOff && this.audio >= 0 && this.isActiveAt(this.audio, time)) {
+      this.leader = this.audio;
+      this.leaderHandedOff = false;
+    }
+    this.selectLeaderFor(time);
+    this.videos.forEach((_, index) => {
+      this.setTime(index, this.targetTimeFor(index, time));
+      if (range && !this.isActiveAt(index, time)) {
+        this.buffering.delete(index);
+        this.pauseElement(index);
+      }
+    });
     if (this.wantPlaying) {
-      if (range && time >= range.end - .06) {
+      if (range && time >= range.end - END_EPSILON) {
         this.pause();
         return;
       }
-      // Release any buffer-hold pause so both videos fetch the new seek target in parallel.
-      if (this.buffering.size || this.videos.some((video) => video.paused)) {
+      const activePaused = this.videos.some((video, index) => this.isActiveAt(index, time) && video.paused);
+      // Release any buffer-hold pause so active videos fetch the new seek target in parallel.
+      if (this.buffering.size || activePaused) {
         this.buffering.clear();
         void this.play({ align: false });
         return;
@@ -173,6 +255,7 @@ export class SyncPlayer {
     if (Number.isFinite(expected) && Math.abs(this.videos[index].currentTime - expected) < .08) return;
     delete this.expected[index].seek;
     this.leader = index;
+    this.leaderHandedOff = false;
     this.seek(this.time());
   }
 
@@ -194,6 +277,7 @@ export class SyncPlayer {
     const time = this.time();
     this.offset = value;
     this.leader = this.audio >= 0 ? this.audio : 0;
+    this.leaderHandedOff = false;
     this.seek(time);
     if (!this.range()) this.pause();
     this.emit();
@@ -202,8 +286,9 @@ export class SyncPlayer {
   setAudio(index) {
     if (index !== -1 && (index < 0 || index >= this.videos.length)) return;
     this.audio = index;
-    if (index >= 0 && this.leader !== index) {
+    if (index >= 0 && this.leader !== index && this.isActiveAt(index)) {
       this.leader = index;
+      this.leaderHandedOff = false;
       this.setElementRate(index, this.rate);
     }
     this.enforceAudio();
@@ -229,14 +314,20 @@ export class SyncPlayer {
 
   holdReadyPeers() {
     if (this.videos.length < 2) return;
-    // Pause only a ready peer while the other video buffers. Leaving buffering
+    const current = this.time();
+    // Pause only a ready peer while the other active video buffers. Leaving buffering
     // videos unpaused prevents Chromium from stopping range fetches at readyState 2.
     this.videos.forEach((video, index) => {
       const peer = 1 - index;
+      if (!this.isActiveAt(index, current)) {
+        this.buffering.delete(index);
+        this.pauseElement(index);
+        return;
+      }
       if (this.buffering.has(index) && video.paused) {
         this.expected[index].playing = true;
         try { Promise.resolve(video.play()).catch(() => {}); } catch {}
-      } else if (this.isReady(index) && !this.buffering.has(index) && this.buffering.has(peer) && !this.shouldIgnorePeerWait(peer)) {
+      } else if (this.isReady(index) && !this.buffering.has(index) && this.buffering.has(peer) && this.isActiveAt(peer, current) && !this.shouldIgnorePeerWait(peer)) {
         this.pauseElement(index);
       }
     });
@@ -259,40 +350,70 @@ export class SyncPlayer {
       this.onError(this.videos.length === 1 ? "请等待视频就绪后再播放。" : "请等待两路视频就绪，并确认它们有重叠的播放时间。");
       return;
     }
-    if (this.time() >= range.end - .1) {
+    const atEnd = this.time() >= range.end - .1 || this.videos.every((_, index) => this.isAtOwnEnd(index));
+    if (atEnd) {
       if (this.wantPlaying) { this.pause(); return; }
       this.seek(range.start);
     } else if (align) {
-      this.videos.forEach((_, index) => this.setTime(index, this.time() + (index === 1 ? this.offset : 0)));
+      const current = this.time();
+      this.selectLeaderFor(current);
+      this.videos.forEach((_, index) => this.setTime(index, this.targetTimeFor(index, current)));
     } else if (this.videos.length === 2) {
+      const current = this.time();
+      this.selectLeaderFor(current);
       const follower = 1 - this.leader;
-      const target = this.time() + (follower === 1 ? this.offset : 0);
-      if (Math.abs(this.videos[follower].currentTime - target) > .35) this.setTime(follower, target);
+      if (this.isActiveAt(follower, current)) {
+        const target = this.targetTimeFor(follower, current);
+        if (Math.abs(this.videos[follower].currentTime - target) > .35) this.setTime(follower, target);
+      }
+    }
+    const currentTime = this.time();
+    this.selectLeaderFor(currentTime);
+    const activeIndices = this.videos.map((_, index) => index).filter((index) => this.isActiveAt(index, currentTime));
+    for (let index = 0; index < this.videos.length; index++) {
+      if (!activeIndices.includes(index)) {
+        this.buffering.delete(index);
+        this.pauseElement(index);
+      }
+    }
+    if (!activeIndices.length) {
+      this.finish();
+      return;
     }
     this.wantPlaying = true;
     this.videos.forEach((video) => { if (video.preload !== "auto") video.preload = "auto"; });
     if (this.buffering.size) { this.emit(); return; }
     const generation = ++this.generation;
-    const results = await Promise.allSettled(this.videos.map((video, index) => {
+    const results = await Promise.allSettled(activeIndices.map((index) => {
+      const video = this.videos[index];
       this.expected[index].playing = true;
       if (!video.paused) return Promise.resolve();
       try { return Promise.resolve(video.play()); } catch (error) { return Promise.reject(error); }
     }));
     if (this.destroyed || generation !== this.generation) return;
-    if (results.some((result) => result.status === "rejected")) {
+    const rejected = results.filter((result) => result.status === "rejected");
+    if (rejected.length) {
+      const reasons = rejected.map((result) => result.reason);
+      const allNotAllowed = reasons.every((err) => err?.name === "NotAllowedError");
       this.pause();
-      this.onError("播放未开始，请再次点击“播放”；如果视频源已失效，请更新视频源。");
+      if (allNotAllowed) {
+        this.onError("浏览器限制了自动播放，请点击“播放”继续。", { kind: "autoplay", name: "NotAllowedError" });
+      } else {
+        this.onError("播放未开始，请再次点击“播放”；如果视频源已失效，请更新视频源。", { kind: "play", reasons });
+      }
     }
     this.emit();
   }
 
   resumeIfReady() {
     if (!this.wantPlaying) return;
+    const currentTime = this.time();
     for (const index of [...this.buffering]) {
-      if (this.isReady(index) || this.shouldIgnorePeerWait(index)) this.buffering.delete(index);
+      if (!this.isActiveAt(index, currentTime) || this.isReady(index) || this.shouldIgnorePeerWait(index)) this.buffering.delete(index);
     }
     if (this.buffering.size) return;
-    if (this.videos.every((_, index) => this.isReady(index)) && this.videos.some((video) => video.paused)) {
+    const activeIndices = this.videos.map((_, index) => index).filter((index) => this.isActiveAt(index, currentTime));
+    if (activeIndices.length && activeIndices.every((index) => this.isReady(index)) && activeIndices.some((index) => this.videos[index].paused)) {
       void this.play({ align: false });
     }
   }
@@ -303,11 +424,16 @@ export class SyncPlayer {
     const range = this.range();
     if (!range) return;
     const time = Math.max(range.start, Math.min(this.time(), range.end));
+    this.selectLeaderFor(time);
     this.videos.forEach((_, index) => {
       this.setElementRate(index, this.rate);
-      const target = time + (index === 1 ? this.offset : 0);
+      const target = this.targetTimeFor(index, time);
       if (forceSeek || Math.abs(this.videos[index].currentTime - target) > .12) {
         this.setTime(index, target, { force: forceSeek });
+      }
+      if (!this.isActiveAt(index, time)) {
+        this.buffering.delete(index);
+        this.pauseElement(index);
       }
     });
     this.enforceAudio();
@@ -317,6 +443,11 @@ export class SyncPlayer {
 
   finish() {
     if (!this.wantPlaying || this.destroyed) return;
+    if (this.videos.length === 2) {
+      const firstEnd = this.videos[0].duration || 0;
+      const secondEnd = (this.videos[1].duration || 0) - this.offset;
+      this.leader = secondEnd > firstEnd ? 1 : 0;
+    }
     this.pause();
     this.onEnded();
   }
@@ -331,28 +462,43 @@ export class SyncPlayer {
       if (this.destroyed) return;
     }
     const range = this.range();
-    if (this.wantPlaying && range && this.time() >= range.end - .06) {
-      this.videos.forEach((_, index) => this.setTime(index, range.end + (index === 1 ? this.offset : 0)));
+    if (this.videos.length === 2 && this.wantPlaying && range) {
+      const firstEnded = this.isAtOwnEnd(0);
+      const secondEnded = this.isAtOwnEnd(1);
+      if (firstEnded && secondEnded) {
+        this.videos.forEach((_, index) => this.setTime(index, this.targetTimeFor(index, range.end)));
+        this.finish();
+        return;
+      }
+      if (firstEnded && !secondEnded) this.holdEndedVideo(0, 1);
+      else if (secondEnded && !firstEnded) this.holdEndedVideo(1, 0);
+    }
+    if (this.wantPlaying && range && this.time() >= range.end - END_EPSILON) {
+      this.videos.forEach((_, index) => this.setTime(index, this.targetTimeFor(index, range.end)));
       this.finish();
       return;
     }
     if (this.wantPlaying) {
+      const currentTime = this.time();
       this.resumeIfReady();
       this.videos.forEach((video, index) => {
-        if (video.paused && !this.isReady(index) && (this.buffering.has(index) || video.seeking)) {
+        if (video.paused && this.isActiveAt(index, currentTime) && !this.isReady(index) && (this.buffering.has(index) || video.seeking)) {
           this.expected[index].playing = true;
           try { Promise.resolve(video.play()).catch(() => {}); } catch {}
         }
       });
     }
-    if (this.videos.length === 2 && this.wantPlaying && !this.buffering.size && this.videos.every((video) => !video.paused && !video.seeking && video.readyState >= 3)) {
-      const follower = 1 - this.leader;
-      const target = this.time() + (follower === 1 ? this.offset : 0);
-      const difference = this.videos[follower].currentTime - target;
-      if (Math.abs(difference) > .45) { this.setElementRate(follower, this.rate); this.setTime(follower, target); }
-      else {
-        const corrected = Math.abs(difference) > .08 ? this.rate * (difference > 0 ? .96 : 1.04) : this.rate;
-        this.setElementRate(follower, Math.max(MIN_RATE, Math.min(MAX_RATE, corrected)));
+    if (this.videos.length === 2 && this.wantPlaying && !this.buffering.size) {
+      const currentTime = this.time();
+      if (this.isActiveAt(0, currentTime) && this.isActiveAt(1, currentTime) && this.videos.every((video) => !video.paused && !video.seeking && video.readyState >= 3)) {
+        const follower = 1 - this.leader;
+        const target = this.targetTimeFor(follower, currentTime);
+        const difference = this.videos[follower].currentTime - target;
+        if (Math.abs(difference) > .45) { this.setElementRate(follower, this.rate); this.setTime(follower, target); }
+        else {
+          const corrected = Math.abs(difference) > .08 ? this.rate * (difference > 0 ? .96 : 1.04) : this.rate;
+          this.setElementRate(follower, Math.max(MIN_RATE, Math.min(MAX_RATE, corrected)));
+        }
       }
     }
     this.emit();

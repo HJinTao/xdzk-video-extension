@@ -16,6 +16,11 @@ import {
   toggleManualWatched
 } from "../extension/lib/watch-progress.js";
 import {
+  AUTO_RECOVERY_RETRY_DELAY_MS,
+  buildFailureActions,
+  decideMediaRecovery
+} from "../extension/lib/source-recovery.js";
+import {
   buildAudioPref,
   channelRole,
   mediaRole,
@@ -78,15 +83,33 @@ test("parses playVideo2Keda infostr into dual camera media and handles error pag
   assert.deepEqual(parseSubtitleResponseText("<html>请先登录</html>"), { failed: true });
 });
 
-test("watch progress transitions unwatched -> watching -> watched, supports resume and manual toggles", async () => {
+test("watch progress transitions unwatched -> watching -> watched only on ended or manual toggle, and preserves legacy watched records", async () => {
   assert.equal(computeWatchStatus(null), "unwatched");
   const watching = mergeWatchProgress(null, { liveId: "101", courseKey: "code:CS101", time: 120, duration: 600, now: 1000 });
   assert.equal(watching.status, "watching");
   assert.equal(resumeTimeFor(watching, 600), 120);
 
-  const autoWatched = mergeWatchProgress(watching, { liveId: "101", courseKey: "code:CS101", time: 545, duration: 600, now: 2000 });
+  // Reaching 90%+ or 99% without ending stays "watching" and supports resume.
+  const nearEnd = mergeWatchProgress(watching, { liveId: "101", courseKey: "code:CS101", time: 545, duration: 600, now: 2000 });
+  assert.equal(nearEnd.status, "watching");
+  assert.equal(resumeTimeFor(nearEnd, 600), 545);
+
+  const veryNearEnd = mergeWatchProgress(nearEnd, { liveId: "101", courseKey: "code:CS101", time: 595, duration: 600, now: 2100 });
+  assert.equal(veryNearEnd.status, "watching");
+  assert.equal(resumeTimeFor(veryNearEnd, 600), 595);
+
+  const lastSecond = mergeWatchProgress(veryNearEnd, { liveId: "101", courseKey: "code:CS101", time: 599, duration: 600, now: 2200 });
+  assert.equal(lastSecond.status, "watching");
+  assert.equal(resumeTimeFor(lastSecond, 600), 0);
+
+  // Only actually reaching playback end marks the lesson as watched.
+  const autoWatched = mergeWatchProgress(lastSecond, { liveId: "101", courseKey: "code:CS101", time: 600, duration: 600, ended: true, now: 2500 });
   assert.equal(autoWatched.status, "watched");
+  assert.equal(autoWatched.ratio, 1);
   assert.equal(resumeTimeFor(autoWatched, 600), 0);
+
+  // Legacy records already stored with status: "watched" stay watched.
+  assert.equal(computeWatchStatus({ liveId: "old", status: "watched", ratio: 0.91, time: 546, duration: 600 }), "watched");
 
   // Re-watching from the start preserves watched status.
   const rewatching = mergeWatchProgress(autoWatched, { liveId: "101", courseKey: "code:CS101", time: 30, duration: 600, now: 3000 });
@@ -179,8 +202,13 @@ test("controller fetches course playlist, switches lessons seamlessly and loads 
   assert.match(sub0.text, /下一节课字幕/);
   assert.equal(subtitleFetches, 1);
 
-  const saved = await controller.dispatch({
+  const partialSaved = await controller.dispatch({
     type: "SAVE_PROGRESS", liveId: "102", courseKey: playlist.courseKey, time: 950, duration: 1000, ended: false
+  }, playerSender);
+  assert.equal(partialSaved.record.status, "watching");
+
+  const saved = await controller.dispatch({
+    type: "SAVE_PROGRESS", liveId: "102", courseKey: playlist.courseKey, time: 1000, duration: 1000, ended: true
   }, playerSender);
   assert.equal(saved.record.status, "watched");
 
@@ -405,4 +433,58 @@ test("refreshing an idle player ignores a source tab that navigated to another l
   const refreshed = await controller.dispatch({ type: "GET_PLAYER", id: playerId, refresh: true, auto: true }, playerSender);
   assert.equal(refreshed.currentLiveId, "100");
   assert.match(refreshed.media[0].url, /CloudIPC-demo-a.*1700008888/);
+});
+
+test("source recovery state machine handles concurrent errors, bounded delayed retry and failure actions", () => {
+  const mediaDetail = { kind: "media", index: 0, wasPlaying: true };
+  // First error triggers immediate auto-refresh (attempt 1).
+  assert.deepEqual(decideMediaRecovery({
+    detail: mediaDetail,
+    currentLiveId: "102",
+    recoveryAttempts: 0,
+    lastAutoRefreshSuccessAt: 0,
+    now: 50_000
+  }), { action: "recover", delayMs: 0, attempt: 1 });
+
+  // Concurrent error while refreshing, waiting for delayed retry, or fetching lesson is ignored.
+  assert.deepEqual(decideMediaRecovery({ detail: mediaDetail, currentLiveId: "102", autoRefreshing: true }), { action: "ignore" });
+  assert.deepEqual(decideMediaRecovery({ detail: mediaDetail, currentLiveId: "102", retryScheduled: true }), { action: "ignore" });
+  assert.deepEqual(decideMediaRecovery({ detail: mediaDetail, currentLiveId: "102", fetchingLesson: true }), { action: "ignore" });
+
+  // Second error after attempt 1 schedules short delayed retry (attempt 2).
+  assert.deepEqual(decideMediaRecovery({
+    detail: mediaDetail,
+    currentLiveId: "102",
+    recoveryAttempts: 1,
+    lastAutoRefreshSuccessAt: 50_000,
+    now: 50_500
+  }), { action: "recover", delayMs: AUTO_RECOVERY_RETRY_DELAY_MS, attempt: 2 });
+
+  // Exhausted attempts within the same incident or prior fatal refresh failure stops retrying.
+  assert.deepEqual(decideMediaRecovery({
+    detail: mediaDetail,
+    currentLiveId: "102",
+    recoveryAttempts: 2,
+    lastAutoRefreshSuccessAt: 50_000,
+    now: 52_000
+  }), { action: "fail" });
+  assert.deepEqual(decideMediaRecovery({ detail: mediaDetail, currentLiveId: "102", autoRefreshFailedFor: "102" }), { action: "fail" });
+
+  // After cooldown elapses with stable playback, a new incident can recover again from attempt 1.
+  assert.deepEqual(decideMediaRecovery({
+    detail: mediaDetail,
+    currentLiveId: "102",
+    recoveryAttempts: 2,
+    lastAutoRefreshSuccessAt: 50_000,
+    now: 85_000
+  }), { action: "recover", delayMs: 0, attempt: 1 });
+
+  const loginActions = buildFailureActions({ reason: "login", onRetry: () => {}, onNext: () => {} });
+  assert.deepEqual(loginActions.map((a) => a.type), ["link", "button", "button"]);
+  assert.equal(loginActions[1].role, "retry");
+  assert.equal(loginActions[2].role, "next");
+
+  const mediaActions = buildFailureActions({ reason: "media", onRetry: () => {}, onNext: null });
+  assert.equal(mediaActions.length, 1);
+  assert.equal(mediaActions[0].label, "重试当前节");
 });

@@ -130,19 +130,24 @@ test("overlapping waits resume together unless the viewer pauses during bufferin
   }
 });
 
-test("finishing a buffered jump at the shared end waits for an explicit replay", async (t) => {
+test("finishing a buffered jump at the end of the longer stream waits for an explicit replay", async (t) => {
   const { videos, engine } = setup();
   t.after(() => engine.destroy());
   videos[1].duration = 60;
   await engine.play();
   videos[1].readyState = 2;
   videos[1].emit("waiting");
+  // Seeking past the shorter video's end holds video 1 at 60 while video 0 plays on at 75.
   engine.seek(75);
   await flush();
-  videos[1].readyState = 4;
-  videos[1].emit("canplay");
+  assert.deepEqual(videos.map((v) => v.currentTime), [75, 60]);
+  assert.equal(videos[0].paused, false);
+  assert.equal(videos[1].paused, true);
+
+  // Seeking to the end of the longer stream pauses both and waits for replay.
+  engine.seek(140);
   await flush();
-  assert.deepEqual(videos.map((v) => v.currentTime), [60, 60]);
+  assert.deepEqual(videos.map((v) => v.currentTime), [120, 60]);
   assert.ok(!engine.wantPlaying && videos.every((v) => v.paused));
 
   await engine.play();
@@ -243,16 +248,16 @@ test("only the chosen audio stays enabled even if native volume controls unmute 
   } finally { engine.destroy(); }
 });
 
-test("offsets clamp seeks to the shared interval and support dragging the second video", async () => {
+test("offsets clamp seeks to the playback interval and support dragging the second video", async () => {
   const { videos, engine } = setup();
   try {
     engine.setOffset(-5); await flush();
-    assert.deepEqual(engine.range(), { start: 5, end: 120 });
+    assert.deepEqual(engine.range(), { start: 5, end: 125 });
     assert.deepEqual(videos.map((video) => video.currentTime), [5, 0]);
     videos[1].currentTime = 12; await flush();
     assert.equal(videos[0].currentTime, 17);
     engine.seek(1000); await flush();
-    assert.deepEqual(videos.map((video) => video.currentTime), [120, 115]);
+    assert.deepEqual(videos.map((video) => video.currentTime), [120, 120]);
     assert.equal(recordingOffset(mediaUrl(), mediaUrl().replace("1789109401000", "1789109406000")), -5);
   } finally { engine.destroy(); }
 });
@@ -276,21 +281,82 @@ test("drift correction follows the chosen leader and never reverses the user see
   } finally { engine.destroy(); }
 });
 
-test("the shorter recording ends the pair and a rejected play leaves both paused", async () => {
-  const { videos, engine, errors } = setup();
+test("the shorter recording holds on its last frame while the longer stream finishes, and rejected play leaves both paused", async () => {
+  let endedCount = 0;
+  const { videos, engine, errors } = setup({ onEnded: () => { endedCount += 1; } });
   try {
     videos[1].duration = 60;
+    engine.setAudio(1);
+    assert.equal(engine.leader, 1);
     await engine.play(); await flush();
-    videos[0].position = 59.99; videos[1].position = 59.99;
+
+    // Simulate Chromium EOF sequence on the shorter leader (pause -> ended at 60s) while video 0 is at 60/120s.
+    videos[0].position = 60;
+    videos[1].position = 60;
+    videos[1].ended = true;
+    videos[1].paused = true;
+    videos[1].emit("pause");
+    videos[1].emit("ended");
+    await flush();
+
+    assert.equal(endedCount, 0, "lesson must not end while the longer stream still has playback left");
+    assert.equal(engine.wantPlaying, true);
+    assert.equal(engine.leader, 0, "leadership hands off from finished shorter video to longer peer");
+    assert.equal(videos[0].paused, false);
+    assert.equal(videos[1].paused, true);
+
+    // Pausing and resuming at 80s must NOT call play() on the already-ended shorter video.
+    videos[0].position = 80;
+    engine.pause();
+    await flush();
+    let shortPlayCalls = 0;
+    const origShortPlay = videos[1].play.bind(videos[1]);
+    videos[1].play = function() { shortPlayCalls += 1; return origShortPlay(); };
+    await engine.play(); await flush();
+    assert.equal(shortPlayCalls, 0);
+    assert.equal(videos[0].paused, false);
+    assert.equal(videos[1].paused, true);
+
+    // Seeking back into the overlap resumes both videos and restores audible leader.
+    videos[1].ended = false;
+    engine.seek(30);
+    await flush();
+    assert.equal(engine.leader, 1);
+    assert.ok(videos.every((v) => !v.paused));
+
+    // Only reaching the end of the longer stream triggers finish/onEnded.
+    videos[0].position = 119.99;
+    videos[1].position = 60;
+    videos[1].ended = true;
     engine.tick(); await flush();
+    assert.equal(endedCount, 1);
     assert.equal(engine.wantPlaying, false);
     assert.ok(videos.every((video) => video.paused));
+
+    // Rejected play leaves both paused and reports an error.
+    videos[1].ended = false;
     videos[1].rejectPlay = true;
     await engine.play(); await flush();
     assert.equal(engine.wantPlaying, false);
     assert.ok(videos.every((video) => video.paused));
     assert.equal(errors.length, 1);
   } finally { engine.destroy(); }
+});
+
+test("NotAllowedError during autoplay reports a gentle autoplay-blocked detail instead of expired source", async (t) => {
+  const details = [];
+  const { videos, engine, errors } = setup({
+    onError: (msg, detail) => { errors.push(msg); details.push(detail); }
+  });
+  t.after(() => engine.destroy());
+  videos[0].play = () => Promise.reject(Object.assign(new Error("autoplay blocked"), { name: "NotAllowedError" }));
+  await engine.play();
+  await flush();
+  assert.equal(engine.wantPlaying, false);
+  assert.equal(details.length, 1);
+  assert.equal(details[0].kind, "autoplay");
+  assert.match(errors[0], /自动播放/);
+  assert.doesNotMatch(errors[0], /失效/);
 });
 
 test("switching audio promotes the audible video to leader so drift correction only nudges the muted peer", async (t) => {

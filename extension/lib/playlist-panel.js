@@ -37,9 +37,10 @@ export function bindPlaylistPanel(doc, {
   let countdownTarget = null;
   let countdownLeft = 0;
 
-  function adjacentLesson(direction) {
-    if (!lessons.length || !currentLiveId) return null;
-    const currentIndex = lessons.findIndex((item) => item.liveId === currentLiveId);
+  function adjacentLesson(direction, fromLiveId = currentLiveId) {
+    const anchor = fromLiveId || currentLiveId;
+    if (!lessons.length || !anchor) return null;
+    const currentIndex = lessons.findIndex((item) => item.liveId === anchor);
     if (currentIndex < 0) return null;
     for (let i = currentIndex + direction; i >= 0 && i < lessons.length; i += direction) {
       if (lessons[i].available) return lessons[i];

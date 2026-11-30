@@ -12,7 +12,7 @@ import { computeWatchStatus, resumeTimeFor } from "../extension/lib/watch-progre
 import { buildAudioPref, mediaRole, mergePlayerPrefs, normalizePlayerPrefs, resolveAudioPref, resolveOffsetPref } from "../extension/lib/player-prefs.js";
 import { bindPlaylistPanel } from "../extension/lib/playlist-panel.js";
 import { bindPlayerFocusGuard, bindPlayerShortcuts } from "../extension/lib/player-shortcuts.js";
-import { canTriggerAutoRefresh, refreshFailureActions, renderMessageBar } from "../extension/lib/source-recovery.js";
+import { buildFailureActions, canTriggerAutoRefresh, decideMediaRecovery, refreshFailureActions, renderMessageBar } from "../extension/lib/source-recovery.js";
 import { enhanceSelect, enhanceSegmentedSelect } from "../extension/lib/custom-select.js";
 import { snapshot, mediaUrl, createPlayerStub } from "./fixtures.mjs";
 
@@ -21,7 +21,7 @@ const code = (await readFile(new URL("../extension/player.js", import.meta.url),
 const flush = () => new Promise((done) => setTimeout(done, 15));
 async function page({ labels = ["画面 1", "画面 2"], captionResult = () => ({ ok: false, error: "本次回放没有可用的课程字幕" }), playlistResult, onMessage, prepareMedia } = {}) {
   const dom = new JSDOM(html, { url: "https://extension.test/player.html?id=demo", runScripts: "outside-only" });
-  Object.assign(dom.window, { SyncPlayer, recordingOffset, bindSubtitles, bindPairedSubtitles, resolveCourseSubtitleAnchor, bindPlaybackSpeed, stepPresetRate, bindTranscript, formatClock, computeWatchStatus, resumeTimeFor, buildAudioPref, mediaRole, mergePlayerPrefs, normalizePlayerPrefs, resolveAudioPref, resolveOffsetPref, bindPlaylistPanel, bindPlayerFocusGuard, bindPlayerShortcuts, canTriggerAutoRefresh, refreshFailureActions, renderMessageBar, enhanceSelect, enhanceSegmentedSelect, createLecturePlayer: createPlayerStub });
+  Object.assign(dom.window, { SyncPlayer, recordingOffset, bindSubtitles, bindPairedSubtitles, resolveCourseSubtitleAnchor, bindPlaybackSpeed, stepPresetRate, bindTranscript, formatClock, computeWatchStatus, resumeTimeFor, buildAudioPref, mediaRole, mergePlayerPrefs, normalizePlayerPrefs, resolveAudioPref, resolveOffsetPref, bindPlaylistPanel, bindPlayerFocusGuard, bindPlayerShortcuts, buildFailureActions, canTriggerAutoRefresh, decideMediaRecovery, refreshFailureActions, renderMessageBar, enhanceSelect, enhanceSegmentedSelect, createLecturePlayer: createPlayerStub });
   let stamp = 1700000000;
   const captionRequests = [];
   dom.window.chrome = { runtime: { async sendMessage(message) {
@@ -305,7 +305,7 @@ test("course playlist switches lessons in place, tracks watched status and count
       }
       if (message.type === "SAVE_PROGRESS") {
         savedProgress.push(message);
-        const status = message.ended || message.time / message.duration >= 0.9 ? "watched" : "watching";
+        const status = message.ended ? "watched" : "watching";
         progress[message.liveId] = { liveId: message.liveId, time: message.time, duration: message.duration, ratio: message.ended ? 1 : message.time / message.duration, status };
         return { ok: true, record: progress[message.liveId] };
       }
@@ -356,14 +356,25 @@ test("course playlist switches lessons in place, tracks watched status and count
   assert.equal(document.querySelectorAll("#playlist-list .playlist-item").length, 1);
   assert.equal(document.querySelector("#playlist-list .playlist-item").dataset.liveId, "102");
 
-  // Clicking Play then ending the lesson triggers auto-next countdown and marks ended.
+  // Clicking Play then ending ONLY a shorter stream while the longer peer still has time left does NOT end the lesson.
+  Object.defineProperty(videos[0], "duration", { configurable: true, get: () => 60 });
   document.querySelector("#play").click();
   await flush();
+  videos[0].currentTime = 60;
+  videos[1].currentTime = 60;
   videos[0].dispatchEvent(new dom.window.Event("ended"));
+  await flush();
+  assert.equal(document.querySelector("#next-countdown").hidden, true);
+  assert.equal(videos[1].paused, false);
+
+  // Once the longer stream also reaches the end, auto-next countdown triggers and marks ended.
+  videos[1].currentTime = 120;
+  videos[1].dispatchEvent(new dom.window.Event("ended"));
   await flush();
   assert.equal(document.querySelector("#next-countdown").hidden, false);
   assert.match(document.querySelector("#next-countdown-text").textContent, /自动播放下一节/);
   assert.ok(savedProgress.some((entry) => entry.liveId === "101" && entry.ended));
+  Object.defineProperty(videos[0], "duration", { configurable: true, get: () => 120 });
 
   // Clicking "立即播放" loads lesson 102 seamlessly in place and begins playback.
   document.querySelector("#play-next-now").click();
@@ -1239,4 +1250,274 @@ test("extended shortcuts control fullscreen, mute memory, captions, view swap, p
   assert.equal(screens.dataset.primary, "0");
   assert.equal(document.querySelector("#playlist-panel").hidden, true);
   assert.deepEqual(videos.map((v) => v.playbackRate), [1, 1]);
+});
+
+test("lesson switch recovers from concurrent dual-stream media errors before metadata and preserves autoplay and resume point", async (t) => {
+  const lessons = [
+    { liveId: "101", index: 1, title: "第 1 讲", shortDate: "09-07", timeRange: "08:30–10:05", available: true },
+    { liveId: "102", index: 2, title: "第 2 讲", shortDate: "09-09", timeRange: "08:30–10:05", available: true },
+    { liveId: "103", index: 3, title: "第 3 讲", shortDate: "09-11", timeRange: "08:30–10:05", available: true }
+  ];
+  const progress = {
+    "102": { liveId: "102", courseKey: "code:CS101", time: 35, duration: 120, ratio: 35 / 120, status: "watching", manual: false }
+  };
+  let videoStates;
+  let refreshCalls = 0;
+  let resolveRefresh;
+  const { dom, document, videos } = await page({
+    playlistResult: { ok: true, supported: true, courseKey: "code:CS101", courseTitle: "数据库系统", currentLiveId: "101", lessons, progress, prefs: { autoPlayNext: true } },
+    onMessage(message) {
+      if (message.type === "GET_PLAYER" && !message.refresh) {
+        return {
+          ok: true, courseTitle: "数据库系统", currentLiveId: "101",
+          media: [
+            { key: mediaKey(mediaUrl("CloudIPC-101-a", 1700000100)), label: "课件", url: mediaUrl("CloudIPC-101-a", 1700000100) },
+            { key: mediaKey(mediaUrl("CloudIPC-101-b", 1700000100)), label: "教室", url: mediaUrl("CloudIPC-101-b", 1700000100) }
+          ]
+        };
+      }
+      if (message.type === "LOAD_LESSON") {
+        return {
+          ok: true, courseTitle: "数据库系统", lessonTitle: `第 ${message.liveId === "102" ? 2 : 3} 讲`, currentLiveId: message.liveId,
+          media: [
+            { key: mediaKey(mediaUrl(`CloudIPC-${message.liveId}-a`, 1700000200)), label: "课件", url: mediaUrl(`CloudIPC-${message.liveId}-a`, 1700000200) },
+            { key: mediaKey(mediaUrl(`CloudIPC-${message.liveId}-b`, 1700000200)), label: "教室", url: mediaUrl(`CloudIPC-${message.liveId}-b`, 1700000200) }
+          ]
+        };
+      }
+      if (message.type === "GET_PLAYER" && message.refresh) {
+        refreshCalls += 1;
+        return new Promise((resolve) => { resolveRefresh = resolve; });
+      }
+    },
+    prepareMedia(win) {
+      videoStates = new WeakMap();
+      const stateOf = (el) => {
+        if (!videoStates.has(el)) videoStates.set(el, { duration: NaN, readyState: 0, paused: true });
+        return videoStates.get(el);
+      };
+      win.HTMLMediaElement.prototype.load = function() {
+        const st = stateOf(this);
+        st.duration = NaN;
+        st.readyState = 0;
+        st.paused = true;
+        this.currentTime = 0;
+      };
+      win.HTMLMediaElement.prototype.play = function() { stateOf(this).paused = false; return Promise.resolve(); };
+      win.HTMLMediaElement.prototype.pause = function() { stateOf(this).paused = true; };
+      for (const video of win.document.querySelectorAll("video")) {
+        Object.defineProperty(video, "duration", { configurable: true, get() { return stateOf(this).duration; } });
+        Object.defineProperty(video, "readyState", { configurable: true, get() { return stateOf(this).readyState; } });
+        Object.defineProperty(video, "paused", { configurable: true, get() { return stateOf(this).paused; } });
+      }
+    }
+  });
+  t.after(() => close(dom));
+
+  const readyAll = () => {
+    for (const video of videos) {
+      const st = videoStates.get(video);
+      st.duration = 120;
+      st.readyState = 4;
+      video.dispatchEvent(new dom.window.Event("loadedmetadata"));
+    }
+  };
+  readyAll();
+  await flush();
+
+  // Switch to lesson 102 (autoplay: true, resumeAt: 35). Before metadata arrives, BOTH videos fire error.
+  document.querySelector("#next-lesson").click();
+  await flush();
+  videos[0].dispatchEvent(new dom.window.Event("error"));
+  videos[1].dispatchEvent(new dom.window.Event("error"));
+  await flush();
+
+  // Only one refresh is triggered, and the 2nd video's concurrent error does NOT overwrite the recovery message.
+  assert.equal(refreshCalls, 1);
+  assert.match(document.querySelector("#message-text").textContent, /正在自动续签/);
+
+  resolveRefresh({
+    ok: true, courseTitle: "数据库系统", currentLiveId: "102",
+    media: [
+      { key: mediaKey(mediaUrl("CloudIPC-102-a", 1700000900)), label: "课件", url: mediaUrl("CloudIPC-102-a", 1700000900) },
+      { key: mediaKey(mediaUrl("CloudIPC-102-b", 1700000900)), label: "教室", url: mediaUrl("CloudIPC-102-b", 1700000900) }
+    ]
+  });
+  await flush();
+  readyAll();
+  await flush();
+
+  // Playback resumes automatically at the saved 35s position.
+  assert.deepEqual(videos.map((v) => v.currentTime), [35, 35]);
+  assert.ok(videos.every((v) => !v.paused));
+});
+
+test("persistent single-camera failure retries twice, pauses without silent degradation and offers retry/next actions", async (t) => {
+  const lessons = [
+    { liveId: "101", index: 1, title: "第 1 讲", shortDate: "09-07", timeRange: "08:30–10:05", available: true },
+    { liveId: "102", index: 2, title: "第 2 讲（坏源）", shortDate: "09-09", timeRange: "08:30–10:05", available: true },
+    { liveId: "103", index: 3, title: "第 3 讲（正常）", shortDate: "09-11", timeRange: "08:30–10:05", available: true }
+  ];
+  let autoRefreshCalls = 0;
+  const loadedLessons = [];
+  const { dom, document, videos } = await page({
+    playlistResult: { ok: true, supported: true, courseKey: "code:CS101", courseTitle: "数据库系统", currentLiveId: "101", lessons, progress: {}, prefs: { autoPlayNext: true } },
+    onMessage(message) {
+      if (message.type === "GET_PLAYER" && !message.refresh) {
+        return {
+          ok: true, courseTitle: "数据库系统", currentLiveId: "101",
+          media: [
+            { key: mediaKey(mediaUrl("CloudIPC-101-a", 1700000100)), label: "课件", url: mediaUrl("CloudIPC-101-a", 1700000100) },
+            { key: mediaKey(mediaUrl("CloudIPC-101-b", 1700000100)), label: "教室", url: mediaUrl("CloudIPC-101-b", 1700000100) }
+          ]
+        };
+      }
+      if (message.type === "LOAD_LESSON") {
+        loadedLessons.push(message.liveId);
+        return {
+          ok: true, courseTitle: "数据库系统", lessonTitle: `第 ${message.liveId} 讲`, currentLiveId: message.liveId,
+          media: [
+            { key: mediaKey(mediaUrl(`CloudIPC-${message.liveId}-a`, 1700000200)), label: "课件", url: mediaUrl(`CloudIPC-${message.liveId}-a`, 1700000200) },
+            { key: mediaKey(mediaUrl(`CloudIPC-${message.liveId}-b`, 1700000200)), label: "教室", url: mediaUrl(`CloudIPC-${message.liveId}-b`, 1700000200) }
+          ]
+        };
+      }
+      if (message.type === "GET_PLAYER" && message.refresh) {
+        if (message.auto) autoRefreshCalls += 1;
+        return {
+          ok: true, courseTitle: "数据库系统", currentLiveId: "102",
+          media: [
+            { key: mediaKey(mediaUrl("CloudIPC-102-a", 1700000300 + autoRefreshCalls)), label: "课件", url: mediaUrl("CloudIPC-102-a", 1700000300 + autoRefreshCalls) },
+            { key: mediaKey(mediaUrl("CloudIPC-102-b", 1700000300 + autoRefreshCalls)), label: "教室", url: mediaUrl("CloudIPC-102-b", 1700000300 + autoRefreshCalls) }
+          ]
+        };
+      }
+    },
+    prepareMedia(win) {
+      const states = new WeakMap();
+      Object.defineProperty(win.HTMLMediaElement.prototype, "paused", { configurable: true, get() { return states.get(this) ?? true; } });
+      win.HTMLMediaElement.prototype.play = function() { states.set(this, false); return Promise.resolve(); };
+      win.HTMLMediaElement.prototype.pause = function() { states.set(this, true); };
+      // Shorten the 2nd-attempt backoff timer so the test exercises the real setTimeout path quickly.
+      const origDecide = win.decideMediaRecovery;
+      win.decideMediaRecovery = (opts) => origDecide({ ...opts, retryDelayMs: 25 });
+    }
+  });
+  t.after(() => close(dom));
+
+  // Switch to lesson 102 and fail video 1 persistently across both recovery attempts.
+  document.querySelector("#next-lesson").click();
+  await flush();
+  // Attempt 1 (immediate)
+  videos[1].dispatchEvent(new dom.window.Event("error"));
+  await flush();
+  assert.equal(autoRefreshCalls, 1);
+
+  // Error again after attempt 1 -> schedules delayed attempt 2 (25ms); concurrent error during wait is ignored.
+  videos[1].dispatchEvent(new dom.window.Event("error"));
+  videos[0].dispatchEvent(new dom.window.Event("error"));
+  assert.match(document.querySelector("#message-text").textContent, /稍后自动重试/);
+  await new Promise((done) => setTimeout(done, 45));
+  assert.equal(autoRefreshCalls, 2);
+
+  // Error again after attempt 2 -> stops retrying, keeps dual mode paused, and renders Retry + Next buttons.
+  videos[1].dispatchEvent(new dom.window.Event("error"));
+  await flush();
+  assert.equal(autoRefreshCalls, 2);
+  assert.equal(document.querySelector(".screens").dataset.mode, "dual");
+  assert.ok(videos.every((v) => v.paused));
+  assert.match(document.querySelector("#message-text").textContent, /画面 2 加载失败/);
+  const retryBtn = document.querySelector("#message .message-retry");
+  const nextBtn = document.querySelector("#message .message-next");
+  assert.ok(retryBtn && nextBtn);
+
+  // Clicking "跳到下一节" smoothly switches to lesson 103 and plays.
+  nextBtn.click();
+  await flush();
+  assert.deepEqual(loadedLessons, ["102", "103"]);
+  assert.match(videos[0].src, /CloudIPC-103-a/);
+  assert.ok(videos.every((v) => !v.paused));
+});
+
+test("LOAD_LESSON failure offers retry for the failed lesson and skips past it on 跳到下一节 without cross-writing progress", async (t) => {
+  const lessons = [
+    { liveId: "101", index: 1, title: "第 1 讲", shortDate: "09-07", timeRange: "08:30–10:05", available: true },
+    { liveId: "102", index: 2, title: "第 2 讲（生成中）", shortDate: "09-09", timeRange: "08:30–10:05", available: true },
+    { liveId: "103", index: 3, title: "第 3 讲", shortDate: "09-11", timeRange: "08:30–10:05", available: true }
+  ];
+  const requestedLessons = [];
+  let resolveSlowSave;
+  const savedTargets = [];
+  const { dom, document, videos } = await page({
+    playlistResult: { ok: true, supported: true, courseKey: "code:CS101", courseTitle: "数据库系统", currentLiveId: "101", lessons, progress: {}, prefs: { autoPlayNext: true } },
+    onMessage(message) {
+      if (message.type === "GET_PLAYER") {
+        return {
+          ok: true, courseTitle: "数据库系统", currentLiveId: "101",
+          media: [
+            { key: mediaKey(mediaUrl("CloudIPC-101-a")), label: "课件", url: mediaUrl("CloudIPC-101-a") },
+            { key: mediaKey(mediaUrl("CloudIPC-101-b")), label: "教室", url: mediaUrl("CloudIPC-101-b") }
+          ]
+        };
+      }
+      if (message.type === "SAVE_PROGRESS") {
+        savedTargets.push(message.liveId);
+        if (message.liveId === "101" && !resolveSlowSave) {
+          return new Promise((resolve) => {
+            resolveSlowSave = () => resolve({ ok: true, record: { liveId: "101", time: 50, duration: 120, ratio: 50 / 120, status: "watching" } });
+          });
+        }
+        return { ok: true, record: { liveId: message.liveId, time: message.time, duration: message.duration, ratio: 0.2, status: "watching" } };
+      }
+      if (message.type === "LOAD_LESSON") {
+        requestedLessons.push(message.liveId);
+        if (message.liveId === "102") {
+          return { ok: false, reason: "generating", error: "该课次的视频回看仍在生成中，暂时无法播放。" };
+        }
+        return {
+          ok: true, courseTitle: "数据库系统", lessonTitle: "第 3 讲", currentLiveId: "103",
+          media: [
+            { key: mediaKey(mediaUrl("CloudIPC-103-a")), label: "课件", url: mediaUrl("CloudIPC-103-a") },
+            { key: mediaKey(mediaUrl("CloudIPC-103-b")), label: "教室", url: mediaUrl("CloudIPC-103-b") }
+          ]
+        };
+      }
+    },
+    prepareMedia(win) {
+      const states = new WeakMap();
+      Object.defineProperty(win.HTMLMediaElement.prototype, "paused", { configurable: true, get() { return states.get(this) ?? true; } });
+      win.HTMLMediaElement.prototype.play = function() { states.set(this, false); return Promise.resolve(); };
+      win.HTMLMediaElement.prototype.pause = function() { states.set(this, true); };
+    }
+  });
+  t.after(() => close(dom));
+
+  // Trigger a save on 101 that resolves slowly, then switch to 102 (which fails with generating).
+  videos[0].currentTime = 50;
+  videos[1].currentTime = 50;
+  document.querySelector("#next-lesson").click();
+  resolveSlowSave?.();
+  await flush();
+
+  assert.deepEqual(requestedLessons, ["102"]);
+  assert.match(document.querySelector("#message-text").textContent, /视频回看仍在生成中/);
+  assert.ok(document.querySelector("#message .message-retry"));
+  assert.ok(document.querySelector("#message .message-next"));
+
+  // Clicking retry retries lesson 102.
+  document.querySelector("#message .message-retry").click();
+  await flush();
+  assert.deepEqual(requestedLessons, ["102", "102"]);
+
+  // Clicking "跳到下一节" skips past failed lesson 102 directly to lesson 103.
+  document.querySelector("#message .message-next").click();
+  await flush();
+  assert.deepEqual(requestedLessons, ["102", "102", "103"]);
+  assert.match(videos[0].src, /CloudIPC-103-a/);
+
+  // Lesson 101's progress badge was saved under 101, not leaked onto lesson 103.
+  const item101 = document.querySelector('#playlist-list .playlist-item[data-live-id="101"]');
+  const item103 = document.querySelector('#playlist-list .playlist-item[data-live-id="103"]');
+  assert.equal(item101.dataset.status, "watching");
+  assert.equal(item103.dataset.status, "unwatched");
 });

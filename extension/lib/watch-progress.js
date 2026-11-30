@@ -1,8 +1,7 @@
 import { mergePlayerPrefs, normalizePlayerPrefs } from "./player-prefs.js";
 
-export const WATCHED_RATIO = 0.9;
 export const MIN_WATCH_SECONDS = 5;
-export const RESUME_END_MARGIN = 10;
+export const RESUME_END_MARGIN = 2;
 export const PROGRESS_LIMIT = 500;
 export const PROGRESS_KEY = "watchProgress:v1";
 export const PREFS_KEY = "playerPrefs:v1";
@@ -11,9 +10,7 @@ export function computeWatchStatus(record) {
   if (!record || typeof record !== "object") return "unwatched";
   if (record.status === "watched") return "watched";
   if (record.manual && record.status === "unwatched") return "unwatched";
-  const ratio = Number(record.ratio) || 0;
   const time = Number(record.time) || 0;
-  if (ratio >= WATCHED_RATIO) return "watched";
   if (time >= MIN_WATCH_SECONDS) return "watching";
   return "unwatched";
 }
@@ -37,7 +34,7 @@ export function mergeWatchProgress(existing, { liveId, courseKey = "", time = 0,
 
   const wasWatched = computeWatchStatus(existing) === "watched";
   let status = "unwatched";
-  if (ended || ratio >= WATCHED_RATIO || wasWatched) status = "watched";
+  if (ended || wasWatched) status = "watched";
   else if (clampedTime >= MIN_WATCH_SECONDS) status = "watching";
 
   return {
@@ -45,9 +42,9 @@ export function mergeWatchProgress(existing, { liveId, courseKey = "", time = 0,
     courseKey: courseKey || existing?.courseKey || "",
     time: ended && safeDuration > 0 ? safeDuration : clampedTime,
     duration: safeDuration,
-    ratio: status === "watched" ? Math.max(ratio, existing?.ratio || 0, ended ? 1 : WATCHED_RATIO) : ratio,
+    ratio: status === "watched" ? (ended ? 1 : Math.max(ratio, existing?.ratio || 0)) : ratio,
     status,
-    manual: status === "watched" && wasWatched && !!existing?.manual && !ended && ratio < WATCHED_RATIO,
+    manual: status === "watched" && wasWatched && !!existing?.manual && !ended,
     updatedAt: now
   };
 }

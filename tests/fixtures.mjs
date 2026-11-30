@@ -16,9 +16,14 @@ export const pageSender = { id: "test-extension", tab: { id: 1 }, frameId: 0, do
 // jsdom has no media renderer. Exercise page behavior against the same media element.
 export function createPlayerStub(video, url) {
   video.src = url;
+  video.load();
   return {
     fullscreen: false,
-    set url(value) { video.src = value; },
+    set url(value) {
+      const previous = video.getAttribute("src") || video.src || "";
+      video.src = value;
+      if (previous !== value) video.load();
+    },
     reset() { video.removeAttribute("src"); video.load(); },
     destroy() { this.reset(); }
   };

@@ -44,7 +44,7 @@ main :where(button, select):hover:enabled, summary:hover {
   background: var(--tint); color: var(--ink); font-size: 13px;
 }
 .message-actions { display: inline-flex; align-items: center; flex-wrap: wrap; gap: 8px; }
-.message-link, .message-retry {
+.message-link, .message-retry, .message-next {
   display: inline-flex; align-items: center; justify-content: center; gap: 4px;
   min-height: 28px; padding: 3px 10px; border-radius: var(--radius-sm);
   font-size: 12px; font-weight: 600; text-decoration: none;
@@ -54,6 +54,8 @@ main :where(button, select):hover:enabled, summary:hover {
 .message-link { background: var(--action); border-color: var(--action); color: white; }
 .message-link:hover { background: var(--action-hover); border-color: var(--action-hover); }
 .message-retry:hover:enabled { background: var(--wash); border-color: var(--accent); }
+.message-next { border-color: var(--strong-line); color: var(--ink); }
+.message-next:hover:enabled { background: var(--wash); border-color: var(--accent); color: var(--accent); }
 
 .study-layout { display: grid; grid-template-columns: minmax(0, 1fr); gap: 16px; align-items: start; }
 .study-layout.review-open, .study-layout.panel-open { grid-template-columns: minmax(0, 1fr) clamp(310px, 27%, 388px); }

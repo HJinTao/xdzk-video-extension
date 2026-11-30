@@ -20,6 +20,10 @@ const storageKey = (tabId) => `tab:${tabId}`;
 const supportedUrl = (url) => isPlatformUrl(url) || isMediaUrl(url);
 const PLAYER_SESSION_TTL_MS = 24 * 60 * 60 * 1000;
 const PLAYER_SESSION_LIMIT = 30;
+const PLATFORM_FETCH_TIMEOUT_MS = 12_000;
+function timeoutSignal(ms = PLATFORM_FETCH_TIMEOUT_MS) {
+  return typeof AbortSignal !== "undefined" && typeof AbortSignal.timeout === "function" ? AbortSignal.timeout(ms) : undefined;
+}
 function createTaggedError(message, reason = "") {
   const error = /** @type {Error & { reason?: string }} */ (new Error(message));
   if (reason) error.reason = reason;
@@ -255,11 +259,13 @@ export function createController(api, { fetch: fetchImpl = globalThis.fetch } = 
   async function fetchPlaylist(tabId, sourceOrigin, liveId) {
     return runPlatformTask(tabId, sourceOrigin, fetchCoursePlaylistInPage, [liveId, XIDIAN_FID], async (origin, doFetch) => {
       const body = new URLSearchParams({ liveId: String(liveId), fid: XIDIAN_FID });
+      const signal = timeoutSignal();
       const response = await doFetch(`${origin}/xidianpj/live/listSignleCourse`, {
         method: "POST",
         credentials: "include",
         headers: { "Content-Type": "application/x-www-form-urlencoded; charset=UTF-8" },
-        body: body.toString()
+        body: body.toString(),
+        ...(signal ? { signal } : {})
       });
       if (!response.ok) return { ok: false, error: `课程目录请求失败（HTTP ${response.status}）。` };
       return parsePlaylistResponseText(await response.text());
@@ -268,8 +274,10 @@ export function createController(api, { fetch: fetchImpl = globalThis.fetch } = 
 
   async function fetchLessonHtml(tabId, sourceOrigin, liveId) {
     return runPlatformTask(tabId, sourceOrigin, fetchLessonPageInPage, [liveId], async (origin, doFetch) => {
+      const signal = timeoutSignal();
       const response = await doFetch(`${origin}/xidianpj/frontLive/playVideo2Keda?liveId=${encodeURIComponent(liveId)}`, {
-        credentials: "include"
+        credentials: "include",
+        ...(signal ? { signal } : {})
       });
       if (response.status === 401 || response.status === 403) {
         return { ok: false, reason: "login", error: "西电智课登录已过期，请重新登录后更新视频源。" };
@@ -284,16 +292,20 @@ export function createController(api, { fetch: fetchImpl = globalThis.fetch } = 
     const inflight = pendingSubtitles.get(cacheKey);
     if (inflight) return inflight;
     const task = runPlatformTask(tabId, sourceOrigin, fetchLessonSubtitlesInPage, [liveId], async (origin, doFetch) => {
+      const pageSignal = timeoutSignal();
       const pageResponse = await doFetch(`${origin}/xidianpj/live/viewNewCourseLive1?isStudent=1&liveId=${encodeURIComponent(liveId)}`, {
-        credentials: "include"
+        credentials: "include",
+        ...(pageSignal ? { signal: pageSignal } : {})
       });
       if (!pageResponse.ok) return { failed: true };
       const html = await pageResponse.text();
       if (html.includes("请先登录")) return { failed: true };
       const workDetailId = extractWorkDetailId(html);
       if (!workDetailId) return { failed: false };
+      const subSignal = timeoutSignal();
       const subResponse = await doFetch(`${origin}/xidianpj/smartSupervisor/getVideoSubtitles2Vtt?workDetailId=${encodeURIComponent(workDetailId)}`, {
-        credentials: "include"
+        credentials: "include",
+        ...(subSignal ? { signal: subSignal } : {})
       });
       if (!subResponse.ok) return { failed: true };
       return parseSubtitleResponseText(await subResponse.text());
