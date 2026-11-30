@@ -138,13 +138,30 @@ export function bindPlayerFocusGuard(doc) {
   };
 }
 
-export function bindPlayerShortcuts(doc, { getEngine, onTogglePlayback, onSeekDelta, onVolumeDelta }) {
+export function bindPlayerShortcuts(doc, {
+  getEngine,
+  onTogglePlayback,
+  onSeekDelta,
+  onVolumeDelta,
+  onToggleFullscreen = undefined,
+  onToggleMute = undefined,
+  onToggleCaptions = undefined,
+  onSwapViews = undefined,
+  onTogglePlaylist = undefined,
+  onStepRate = undefined,
+  onResetRate = undefined
+}) {
   const ElementCtor = doc.defaultView?.Element || globalThis.Element;
   const onKeyDown = (event) => {
-    const engine = getEngine();
-    if (!engine?.range() || event.defaultPrevented || event.ctrlKey || event.metaKey || event.altKey) return;
+    if (event.defaultPrevented || event.isComposing || event.ctrlKey || event.metaKey || event.altKey) return;
     const target = event.target;
     if (isEditableTarget(target)) return;
+    if (event.code === "KeyL" && !event.shiftKey) {
+      if (onTogglePlaylist?.()) event.preventDefault();
+      return;
+    }
+    const engine = getEngine();
+    if (!engine?.range()) return;
     if (event.code === "ArrowRight" || event.code === "ArrowLeft") {
       event.preventDefault();
       const step = event.shiftKey ? 10 : 5;
@@ -161,6 +178,35 @@ export function bindPlayerShortcuts(doc, { getEngine, onTogglePlayback, onSeekDe
       if (ElementCtor && target instanceof ElementCtor && target.matches("button, a, summary")) return;
       event.preventDefault();
       onVolumeDelta(event.code === "ArrowUp" ? 0.1 : -0.1);
+      return;
+    }
+    if ((event.code === "BracketLeft" && !event.shiftKey) || (event.code === "Comma" && event.shiftKey)) {
+      if (onStepRate) { event.preventDefault(); onStepRate(-1); }
+      return;
+    }
+    if ((event.code === "BracketRight" && !event.shiftKey) || (event.code === "Period" && event.shiftKey)) {
+      if (onStepRate) { event.preventDefault(); onStepRate(1); }
+      return;
+    }
+    if (event.shiftKey) return;
+    if (event.code === "Backslash") {
+      if (onResetRate) { event.preventDefault(); onResetRate(); }
+      return;
+    }
+    if (event.code === "KeyF") {
+      if (onToggleFullscreen) { event.preventDefault(); onToggleFullscreen(); }
+      return;
+    }
+    if (event.code === "KeyM") {
+      if (onToggleMute) { event.preventDefault(); onToggleMute(); }
+      return;
+    }
+    if (event.code === "KeyC") {
+      if (onToggleCaptions?.()) event.preventDefault();
+      return;
+    }
+    if (event.code === "KeyS") {
+      if (onSwapViews?.()) event.preventDefault();
     }
   };
   doc.addEventListener("keydown", onKeyDown);

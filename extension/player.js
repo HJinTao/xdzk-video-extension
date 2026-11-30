@@ -2,7 +2,7 @@ import { SyncPlayer, recordingOffset } from "./lib/sync-player.js";
 import { bindSubtitles } from "./lib/subtitles.js";
 import { bindPairedSubtitles, resolveCourseSubtitleAnchor } from "./lib/paired-subtitles.js";
 import { createLecturePlayer } from "./lib/lecture-player.js";
-import { bindPlaybackSpeed } from "./lib/playback-speed.js";
+import { bindPlaybackSpeed, stepPresetRate } from "./lib/playback-speed.js";
 import { bindTranscript } from "./lib/transcript.js";
 import { formatClock } from "./lib/media.js";
 import { resumeTimeFor } from "./lib/watch-progress.js";
@@ -29,6 +29,7 @@ let changingSources = false;
 let openedReview = false;
 let editingTimeline = false;
 let savedAudio = 0;
+let lastAudibleAudio = 0;
 let savedRate = 1;
 let savedVolume = 1;
 let playerPrefs = normalizePlayerPrefs();
@@ -69,9 +70,60 @@ function savePlayerPrefs(patch) {
 }
 
 function syncAudioRadios(value) {
+  if (value >= 0) lastAudibleAudio = value;
   document.querySelectorAll('input[name="audio"]').forEach((radio) => {
     /** @type {HTMLInputElement} */ (radio).checked = Number(/** @type {HTMLInputElement} */ (radio).value) === value;
   });
+}
+
+function applyAudioSelection(nextAudio) {
+  const resolved = singleMode ? (nextAudio === -1 ? -1 : 0) : nextAudio;
+  userTouchedAudio = true;
+  savedAudio = resolved;
+  syncAudioRadios(savedAudio);
+  engine?.setAudio(savedAudio);
+  const audioPref = buildAudioPref(savedAudio, selectedPair());
+  if (audioPref) savePlayerPrefs({ audio: audioPref, ...(courseKey ? { courseKey } : {}) });
+}
+
+function applyRate(value) {
+  if (!Number.isFinite(value) || value === savedRate) return;
+  savedRate = value;
+  speedControl.set(value);
+  engine?.setRate(value);
+  savePlayerPrefs({ rate: value });
+}
+
+function toggleMute() {
+  if (!engine) return;
+  if (savedAudio >= 0) {
+    lastAudibleAudio = savedAudio;
+    applyAudioSelection(-1);
+    return;
+  }
+  applyAudioSelection(singleMode ? 0 : (lastAudibleAudio === 1 ? 1 : 0));
+}
+
+function toggleCaptions() {
+  if (/** @type {HTMLButtonElement} */ ($("toggle-captions")).disabled) return false;
+  captionsEnabled = !captionsEnabled;
+  refreshCaptions();
+  savePlayerPrefs({ captionsEnabled });
+  return true;
+}
+
+function toggleFullscreen() {
+  const activeFullscreen = players.find((player) => player?.fullscreen);
+  if (activeFullscreen) {
+    activeFullscreen.fullscreen = false;
+    return;
+  }
+  if (document.fullscreenElement) {
+    void document.exitFullscreen?.().catch(() => {});
+    return;
+  }
+  const target = players[singleMode ? 0 : primary];
+  if (target) target.fullscreen = true;
 }
 
 function applyVolume(value) {
@@ -752,11 +804,7 @@ $("reset-offset")?.addEventListener("click", () => {
   if (courseKey) savePlayerPrefs({ courseKey, offset: null });
 });
 document.querySelectorAll('input[name="audio"]').forEach((radio) => radio.addEventListener("change", () => {
-  userTouchedAudio = true;
-  savedAudio = Number(/** @type {HTMLInputElement} */ (radio).value);
-  engine?.setAudio(savedAudio);
-  const audioPref = buildAudioPref(savedAudio, selectedPair());
-  if (audioPref) savePlayerPrefs({ audio: audioPref, ...(courseKey ? { courseKey } : {}) });
+  applyAudioSelection(Number(/** @type {HTMLInputElement} */ (radio).value));
 }));
 videos.forEach((video, index) => {
   video.addEventListener("volumechange", () => {
@@ -773,11 +821,7 @@ for (let index = 0; index < 2; index++) $("source-" + index).addEventListener("c
 $("refresh").addEventListener("click", () => { void load({ refresh: true }); });
 $("swap-views").addEventListener("click", () => setPrimary(1 - primary));
 $("toggle-review").addEventListener("click", (event) => showReview($("review").hidden, { focus: !focusGuard.isPointerEvent(event) }));
-$("toggle-captions").addEventListener("click", () => {
-  captionsEnabled = !captionsEnabled;
-  refreshCaptions();
-  savePlayerPrefs({ captionsEnabled });
-});
+$("toggle-captions").addEventListener("click", toggleCaptions);
 $("close-review").addEventListener("click", (event) => showReview(false, { focus: !focusGuard.isPointerEvent(event) }));
 $("review-source").addEventListener("change", () => selectReview(Number(/** @type {HTMLSelectElement} */ ($("review-source")).value)));
 
@@ -795,6 +839,25 @@ const unbindShortcuts = bindPlayerShortcuts(document, {
     savedVolume = nextVolume;
     applyVolume(savedVolume);
     scheduleVolumeSave(savedVolume);
+  },
+  onToggleFullscreen: toggleFullscreen,
+  onToggleMute: toggleMute,
+  onToggleCaptions: toggleCaptions,
+  onSwapViews() {
+    if (singleMode || /** @type {HTMLButtonElement} */ ($("swap-views")).disabled) return false;
+    setPrimary(1 - primary);
+    return true;
+  },
+  onTogglePlaylist() {
+    if ($("toggle-playlist").hidden) return false;
+    playlist.show($("playlist-panel").hidden, { focus: false });
+    return true;
+  },
+  onStepRate(direction) {
+    applyRate(stepPresetRate(engine?.rate || savedRate, direction));
+  },
+  onResetRate() {
+    applyRate(1);
   }
 });
 

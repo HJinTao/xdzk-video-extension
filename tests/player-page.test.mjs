@@ -6,7 +6,7 @@ import { SyncPlayer, recordingOffset } from "../extension/lib/sync-player.js";
 import { mediaKey, formatClock } from "../extension/lib/media.js";
 import { bindSubtitles } from "../extension/lib/subtitles.js";
 import { bindPairedSubtitles, resolveCourseSubtitleAnchor } from "../extension/lib/paired-subtitles.js";
-import { bindPlaybackSpeed } from "../extension/lib/playback-speed.js";
+import { bindPlaybackSpeed, stepPresetRate } from "../extension/lib/playback-speed.js";
 import { bindTranscript } from "../extension/lib/transcript.js";
 import { computeWatchStatus, resumeTimeFor } from "../extension/lib/watch-progress.js";
 import { buildAudioPref, mediaRole, mergePlayerPrefs, normalizePlayerPrefs, resolveAudioPref, resolveOffsetPref } from "../extension/lib/player-prefs.js";
@@ -21,7 +21,7 @@ const code = (await readFile(new URL("../extension/player.js", import.meta.url),
 const flush = () => new Promise((done) => setTimeout(done, 15));
 async function page({ labels = ["画面 1", "画面 2"], captionResult = () => ({ ok: false, error: "本次回放没有可用的课程字幕" }), playlistResult, onMessage, prepareMedia } = {}) {
   const dom = new JSDOM(html, { url: "https://extension.test/player.html?id=demo", runScripts: "outside-only" });
-  Object.assign(dom.window, { SyncPlayer, recordingOffset, bindSubtitles, bindPairedSubtitles, resolveCourseSubtitleAnchor, bindPlaybackSpeed, bindTranscript, formatClock, computeWatchStatus, resumeTimeFor, buildAudioPref, mediaRole, mergePlayerPrefs, normalizePlayerPrefs, resolveAudioPref, resolveOffsetPref, bindPlaylistPanel, bindPlayerFocusGuard, bindPlayerShortcuts, canTriggerAutoRefresh, refreshFailureActions, renderMessageBar, enhanceSelect, enhanceSegmentedSelect, createLecturePlayer: createPlayerStub });
+  Object.assign(dom.window, { SyncPlayer, recordingOffset, bindSubtitles, bindPairedSubtitles, resolveCourseSubtitleAnchor, bindPlaybackSpeed, stepPresetRate, bindTranscript, formatClock, computeWatchStatus, resumeTimeFor, buildAudioPref, mediaRole, mergePlayerPrefs, normalizePlayerPrefs, resolveAudioPref, resolveOffsetPref, bindPlaylistPanel, bindPlayerFocusGuard, bindPlayerShortcuts, canTriggerAutoRefresh, refreshFailureActions, renderMessageBar, enhanceSelect, enhanceSegmentedSelect, createLecturePlayer: createPlayerStub });
   let stamp = 1700000000;
   const captionRequests = [];
   dom.window.chrome = { runtime: { async sendMessage(message) {
@@ -1131,4 +1131,112 @@ test("pointer clicks on controls return focus to player while preserving keyboar
   assert.equal(document.activeElement, document.querySelector('#playlist-panel .ui-segmented-btn[aria-checked="true"]'));
   document.querySelector("#close-playlist").click();
   assert.equal(document.activeElement, playlistBtn);
+});
+
+test("extended shortcuts control fullscreen, mute memory, captions, view swap, playlist and preset speed stepping", async (t) => {
+  const lessons = [
+    { liveId: "101", index: 1, title: "第 1 讲", shortDate: "09-07", timeRange: "08:30–10:05", available: true },
+    { liveId: "102", index: 2, title: "第 2 讲", shortDate: "09-09", timeRange: "08:30–10:05", available: true }
+  ];
+  const createdPlayers = [];
+  const { dom, document, videos } = await page({
+    labels: ["教室", "课件"],
+    playlistResult: { ok: true, supported: true, courseKey: "code:CS101", courseTitle: "数据库系统", currentLiveId: "101", lessons, progress: {}, prefs: { autoPlayNext: true } },
+    prepareMedia(win) {
+      const origCreate = win.createLecturePlayer;
+      win.createLecturePlayer = (...args) => {
+        const stub = origCreate(...args);
+        createdPlayers.push(stub);
+        return stub;
+      };
+    }
+  });
+  t.after(() => close(dom));
+
+  const { KeyboardEvent, Event } = dom.window;
+  const screens = document.querySelector(".screens");
+  screens.focus();
+  const press = (code, init = {}, target = document.activeElement || document.body) => {
+    target.dispatchEvent(new KeyboardEvent("keydown", { code, bubbles: true, cancelable: true, ...init }));
+  };
+
+  // F toggles fullscreen on current primary screen (index 1 = 课件 initially) and exits cleanly.
+  assert.equal(screens.dataset.primary, "1");
+  press("KeyF");
+  assert.equal(createdPlayers[1].fullscreen, true);
+  assert.equal(createdPlayers[0].fullscreen, false);
+  press("KeyF");
+  assert.equal(createdPlayers[1].fullscreen, false);
+
+  // S swaps primary and secondary views; F then fullscreens the new primary (index 0).
+  press("KeyS");
+  assert.equal(screens.dataset.primary, "0");
+  press("KeyF");
+  assert.equal(createdPlayers[0].fullscreen, true);
+  press("KeyF");
+  assert.equal(createdPlayers[0].fullscreen, false);
+
+  // M mutes and remembers the previously active audio channel (switch to channel 1 first).
+  const audio1 = document.querySelector('input[name="audio"][value="1"]');
+  audio1.checked = true;
+  audio1.dispatchEvent(new Event("change", { bubbles: true }));
+  assert.deepEqual(videos.map((v) => v.muted), [true, false]);
+  press("KeyM");
+  assert.deepEqual(videos.map((v) => v.muted), [true, true]);
+  assert.equal(document.querySelector('input[name="audio"][value="-1"]').checked, true);
+  press("KeyM");
+  assert.deepEqual(videos.map((v) => v.muted), [true, false]);
+  assert.equal(audio1.checked, true);
+
+  // C toggles dual captions.
+  assert.equal(document.querySelector("#toggle-captions").getAttribute("aria-pressed"), "true");
+  press("KeyC");
+  assert.equal(document.querySelector("#toggle-captions").getAttribute("aria-pressed"), "false");
+  press("KeyC");
+  assert.equal(document.querySelector("#toggle-captions").getAttribute("aria-pressed"), "true");
+
+  // L toggles playlist panel without stealing focus away from .screens.
+  assert.equal(document.querySelector("#playlist-panel").hidden, true);
+  press("KeyL");
+  assert.equal(document.querySelector("#playlist-panel").hidden, false);
+  assert.equal(document.activeElement, screens);
+  press("KeyL");
+  assert.equal(document.querySelector("#playlist-panel").hidden, true);
+  assert.equal(document.activeElement, screens);
+
+  // [ / ] and Shift+, (<) / Shift+. (>) step along PRESET_RATES, and \ resets to 1×.
+  press("BracketRight");
+  assert.deepEqual(videos.map((v) => v.playbackRate), [1.25, 1.25]);
+  press("Period", { shiftKey: true });
+  assert.deepEqual(videos.map((v) => v.playbackRate), [1.5, 1.5]);
+  // Plain '.' without Shift does not change speed.
+  press("Period");
+  assert.deepEqual(videos.map((v) => v.playbackRate), [1.5, 1.5]);
+  // Custom speed (1.37×) steps cleanly to adjacent presets (1.5× up, 1.25× down).
+  const speedInput = document.querySelector("#speed-control input");
+  speedInput.value = "1.37";
+  speedInput.dispatchEvent(new Event("change"));
+  assert.deepEqual(videos.map((v) => v.playbackRate), [1.37, 1.37]);
+  press("BracketLeft");
+  assert.deepEqual(videos.map((v) => v.playbackRate), [1.25, 1.25]);
+  press("Comma", { shiftKey: true });
+  assert.deepEqual(videos.map((v) => v.playbackRate), [1, 1]);
+  press("BracketRight");
+  press("BracketRight");
+  assert.deepEqual(videos.map((v) => v.playbackRate), [1.5, 1.5]);
+  press("Backslash");
+  assert.deepEqual(videos.map((v) => v.playbackRate), [1, 1]);
+
+  // Typing inside editable inputs does not trigger any of the new shortcuts.
+  const search = document.querySelector("#cue-search");
+  press("KeyF", {}, search);
+  press("KeyM", {}, search);
+  press("KeyS", {}, search);
+  press("KeyL", {}, search);
+  press("BracketRight", {}, search);
+  assert.equal(createdPlayers[0].fullscreen, false);
+  assert.deepEqual(videos.map((v) => v.muted), [true, false]);
+  assert.equal(screens.dataset.primary, "0");
+  assert.equal(document.querySelector("#playlist-panel").hidden, true);
+  assert.deepEqual(videos.map((v) => v.playbackRate), [1, 1]);
 });

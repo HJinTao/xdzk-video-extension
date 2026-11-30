@@ -2,6 +2,23 @@ export const MIN_RATE = 0.25;
 export const MAX_RATE = 4;
 export const PRESET_RATES = [0.5, 0.75, 1, 1.25, 1.5, 2, 2.5, 3, 4];
 
+/**
+ * Step a playback rate to the next or previous preset in PRESET_RATES.
+ * @param {number} currentRate
+ * @param {1 | -1} direction
+ */
+export function stepPresetRate(currentRate, direction) {
+  const rate = Number.isFinite(currentRate) ? currentRate : 1;
+  if (direction > 0) {
+    const next = PRESET_RATES.find((preset) => preset > rate + 1e-6);
+    return next ?? Math.max(rate, PRESET_RATES[PRESET_RATES.length - 1]);
+  }
+  for (let i = PRESET_RATES.length - 1; i >= 0; i--) {
+    if (PRESET_RATES[i] < rate - 1e-6) return PRESET_RATES[i];
+  }
+  return Math.min(rate, PRESET_RATES[0]);
+}
+
 const POPOVER_OPEN_EVENT = "xdzk:ui-popover-open";
 let nextSpeedId = 0;
 

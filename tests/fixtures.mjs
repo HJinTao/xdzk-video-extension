@@ -17,6 +17,7 @@ export const pageSender = { id: "test-extension", tab: { id: 1 }, frameId: 0, do
 export function createPlayerStub(video, url) {
   video.src = url;
   return {
+    fullscreen: false,
     set url(value) { video.src = value; },
     reset() { video.removeAttribute("src"); video.load(); },
     destroy() { this.reset(); }
