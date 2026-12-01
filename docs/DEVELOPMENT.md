@@ -7,9 +7,9 @@
 ├── .github/            # CI、自动 Release 工作流与 Issue/PR 模板
 ├── docs/               # 文档与 README 配图
 ├── extension/          # 可直接加载到 Chrome / Edge 的 Manifest V3 扩展源码
-│   ├── lib/            # 核心模块（同步播放器、课程目录、观看进度、字幕、后台控制器）
+│   ├── lib/            # 核心模块（同步播放器、课程目录、整课批量下载队列、观看进度、字幕、后台控制器）
 │   └── vendor/         # 第三方依赖（Artplayer 5.4.0，MIT）
-├── scripts/            # 校验、本地预览、版本号同步、打包与 Release Notes 生成脚本
+├── scripts/            # 校验、本地预览、FFmpeg 双画面批量合成、版本号同步、打包与 Release Notes 生成脚本
 └── tests/              # 基于 Node 内置 test runner 与 jsdom 的单元测试
 ```
 
@@ -23,6 +23,7 @@ npm run check      # 校验 manifest、权限边界、资源引用、JS 语法�
 npm run typecheck  # 单独运行零构建 TypeScript checkJs 静态类型检查
 npm test           # 运行全部单元测试
 npm run preview    # 使用内置 mock 数据预览弹窗与同步播放器页面
+npm run merge      # 调用本地 FFmpeg 批量合成整门课双画面视频（-- --help 查看选项）
 npm run build      # 生成精简版扩展 ZIP 安装包
 ```
 
