@@ -45,6 +45,10 @@ declare namespace chrome {
     function pause(downloadId: number): Promise<void>;
     function resume(downloadId: number): Promise<void>;
     function cancel(downloadId: number): Promise<void>;
+    const onChanged: {
+      addListener(callback: (downloadDelta: any) => void): void;
+      removeListener(callback: (downloadDelta: any) => void): void;
+    };
   }
 }
 

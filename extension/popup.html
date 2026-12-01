@@ -36,27 +36,85 @@
         <button id="open-player" class="button sync-open" disabled><svg viewBox="0 0 24 24" class="icon" aria-hidden="true"><path d="m8 5 11 7-11 7z"/></svg><span id="open-player-label">同步看课</span></button>
       </section>
 
-      <div class="toolbar">
-        <h2 id="files-heading">下载清单</h2>
-        <button id="scan" class="button quiet"><svg viewBox="0 0 24 24" class="icon" aria-hidden="true"><path d="M20 12a8 8 0 1 1-2.3-5.6L20 9m0-5v5h-5"/></svg><span id="scan-label">重新识别</span></button>
+      <div class="mode-bar">
+        <div class="ui-segmented" role="tablist" aria-label="下载范围">
+          <button id="tab-lesson" class="ui-segmented-btn" type="button" role="tab" aria-selected="true" aria-controls="panel-lesson">当前课次</button>
+          <button id="tab-course" class="ui-segmented-btn" type="button" role="tab" aria-selected="false" aria-controls="panel-course" tabindex="-1">
+            <span>整门课</span>
+            <span id="course-tab-badge" class="tab-count" hidden></span>
+          </button>
+        </div>
       </div>
 
-      <section id="empty" class="empty" hidden>
-        <span class="empty-symbol" aria-hidden="true"><svg viewBox="0 0 24 24" class="icon"><path d="m8 5 11 7-11 7z"/></svg></span>
-        <h3>等待视频出现</h3>
-        <p>在回放页点击播放，再点“重新识别”。<br>双画面课程可以分别播放两路画面。</p>
-      </section>
-
-      <div id="media-list" class="media-list" role="list" aria-labelledby="files-heading"></div>
-
-      <footer class="footer">
-        <div class="selection-summary">
-          <label class="select-all"><input id="select-all" type="checkbox" disabled>全选</label>
-          <span id="selection-total" role="status">已选 0 个文件 · 0 B</span>
+      <div id="panel-lesson" role="tabpanel" aria-labelledby="tab-lesson">
+        <div class="toolbar">
+          <h2 id="files-heading">下载清单</h2>
+          <button id="scan" class="button quiet" type="button"><svg viewBox="0 0 24 24" class="icon" aria-hidden="true"><path d="M20 12a8 8 0 1 1-2.3-5.6L20 9m0-5v5h-5"/></svg><span id="scan-label">重新识别</span></button>
         </div>
-        <button id="download-selected" class="button primary" disabled><svg viewBox="0 0 20 20" class="icon" aria-hidden="true"><path d="M10 3v9m-3-3 3 3 3-3M4 13v4h12v-4"/></svg>下载所选画面</button>
-        <div class="footer-note"><label class="save-option"><input id="save-as" type="checkbox"> 每次选择保存位置</label><button id="open-downloads" class="text-button"><span>查看下载</span><svg viewBox="0 0 24 24" class="icon" aria-hidden="true"><path d="M7 17 17 7M9 7h8v8"/></svg></button></div>
-      </footer>
+
+        <section id="empty" class="empty" hidden>
+          <span class="empty-symbol" aria-hidden="true"><svg viewBox="0 0 24 24" class="icon"><path d="m8 5 11 7-11 7z"/></svg></span>
+          <h3>等待视频出现</h3>
+          <p>在回放页点击播放，再点“重新识别”。<br>双画面课程可以分别播放两路画面。</p>
+        </section>
+
+        <div id="media-list" class="media-list" role="list" aria-labelledby="files-heading"></div>
+
+        <footer class="footer">
+          <div class="selection-summary">
+            <label class="select-all"><input id="select-all" type="checkbox" disabled>全选</label>
+            <span id="selection-total" role="status">已选 0 个文件 · 0 B</span>
+          </div>
+          <button id="download-selected" class="button primary" type="button" disabled><svg viewBox="0 0 20 20" class="icon" aria-hidden="true"><path d="M10 3v9m-3-3 3 3 3-3M4 13v4h12v-4"/></svg>下载所选画面</button>
+          <div class="footer-note"><label class="save-option"><input id="save-as" type="checkbox"> 每次选择保存位置</label><button id="open-downloads" class="text-button" type="button"><span>查看下载</span><svg viewBox="0 0 24 24" class="icon" aria-hidden="true"><path d="M7 17 17 7M9 7h8v8"/></svg></button></div>
+        </footer>
+      </div>
+
+      <div id="panel-course" role="tabpanel" aria-labelledby="tab-course" hidden>
+        <div class="toolbar">
+          <h2 id="course-files-heading">整课批量下载</h2>
+          <button id="refresh-course-list" class="button quiet" type="button"><svg viewBox="0 0 24 24" class="icon" aria-hidden="true"><path d="M20 12a8 8 0 1 1-2.3-5.6L20 9m0-5v5h-5"/></svg><span id="refresh-course-label">刷新目录</span></button>
+        </div>
+
+        <section id="batch-banner" class="batch-banner" aria-live="polite" hidden>
+          <div class="batch-head">
+            <strong id="batch-title" class="batch-title">正在准备队列…</strong>
+            <span id="batch-metrics" class="batch-metrics"></span>
+          </div>
+          <progress id="batch-progress" max="100" value="0" aria-label="整课下载总进度"></progress>
+          <p id="batch-detail" class="batch-detail"></p>
+          <p id="batch-error" class="card-error" hidden></p>
+          <div class="batch-actions">
+            <button id="batch-pause-resume" class="button" type="button" hidden>暂停队列</button>
+            <button id="batch-retry" class="button" type="button" hidden>重试未完成</button>
+            <button id="batch-export-manifest" class="button" type="button" hidden>导出合成清单</button>
+            <button id="batch-cancel-clear" class="text-button" type="button" hidden>取消队列</button>
+          </div>
+        </section>
+
+        <section id="course-empty" class="empty" hidden>
+          <span class="empty-symbol" aria-hidden="true"><svg viewBox="0 0 24 24" class="icon"><path d="M4 6h16M4 12h16M4 18h10"/></svg></span>
+          <h3 id="course-empty-title">正在读取课程目录</h3>
+          <p id="course-empty-desc">请稍候，正在拉取同课程全部课次…</p>
+        </section>
+
+        <div id="course-lesson-list" class="course-lesson-list" role="list" aria-labelledby="course-files-heading"></div>
+
+        <footer class="footer">
+          <div class="selection-summary">
+            <label class="select-all"><input id="course-select-all" type="checkbox" disabled>全选可用</label>
+            <span id="course-selection-total" role="status">已选 0 节课</span>
+          </div>
+          <button id="start-course-batch" class="button primary" type="button" disabled><svg viewBox="0 0 20 20" class="icon" aria-hidden="true"><path d="M10 3v9m-3-3 3 3 3-3M4 13v4h12v-4"/></svg><span id="start-course-batch-label">批量下载所选课次</span></button>
+          <div class="footer-note">
+            <label class="save-option"><input id="batch-subtitles" type="checkbox" checked> 连带字幕与合成清单</label>
+            <div class="footer-links">
+              <button id="copy-merge-cmd" class="text-button" type="button" title="复制本地 FFmpeg 批量合成命令"><span>复制合成命令</span></button>
+              <button id="open-course-downloads" class="text-button" type="button"><span>查看下载</span><svg viewBox="0 0 24 24" class="icon" aria-hidden="true"><path d="M7 17 17 7M9 7h8v8"/></svg></button>
+            </div>
+          </div>
+        </footer>
+      </div>
     </div>
   </main>
 
@@ -76,8 +134,20 @@
         <div class="card-actions"><button type="button" class="button preview-button" aria-expanded="false">预览画面</button><button type="button" class="button copy-button">复制链接</button><button type="button" class="button download-button">下载视频</button></div>
         <div class="preview" hidden><div class="lecture-player" role="group" aria-label="预览播放器"><video preload="none" playsinline></video></div><div class="subtitles" role="group" aria-label="预览字幕"></div><div class="speed-control"></div><p class="preview-error" hidden>预览暂时不可用。请刷新回放页面，再重新识别视频。</p></div>
       </div>
-      <div class="download-status" hidden><progress max="100" value="0" aria-label="下载进度"></progress><div class="progress-line"><span class="progress-label"></span><button class="text-button control-button"></button></div></div>
+      <div class="download-status" hidden><progress max="100" value="0" aria-label="下载进度"></progress><div class="progress-line"><span class="progress-label"></span><button class="text-button control-button" type="button"></button></div></div>
       <p class="card-error" role="status" hidden></p>
+    </article>
+  </template>
+
+  <template id="course-lesson-template">
+    <article class="course-lesson-item" role="listitem">
+      <label class="lesson-choice">
+        <input class="lesson-check" type="checkbox" checked>
+        <span class="lesson-seq"></span>
+        <strong class="lesson-title"></strong>
+        <span class="lesson-badge" hidden></span>
+        <small class="lesson-meta"></small>
+      </label>
     </article>
   </template>
 </body>

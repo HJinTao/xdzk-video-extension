@@ -14,6 +14,17 @@ import {
   parsePlayVideoHtml,
   parseSubtitleResponseText
 } from "./course-playlist.js";
+import {
+  BATCH_STORAGE_KEY,
+  buildCourseManifest,
+  buildLessonFileNames,
+  encodeTextDataUrl,
+  extractCourseExportPrefs,
+  mergeCourseManifests,
+  streamFileSuffix,
+  streamRoleKey,
+  summarizeBatch
+} from "./course-batch.js";
 import { createProgressStore } from "./watch-progress.js";
 
 const storageKey = (tabId) => `tab:${tabId}`;
@@ -32,9 +43,17 @@ function createTaggedError(message, reason = "") {
 
 export function createController(api, { fetch: fetchImpl = globalThis.fetch } = {}) {
   const queues = new Map();
+  let batchQueue = Promise.resolve();
   const closedTabs = new Set();
   const pendingSubtitles = new Map();
   const progressStore = createProgressStore(api.storage.local);
+
+  function enqueueBatch(task) {
+    const operation = batchQueue.catch(() => {}).then(task);
+    const pending = operation.finally(() => { if (batchQueue === pending) batchQueue = Promise.resolve(); });
+    batchQueue = pending;
+    return pending;
+  }
 
   function enqueue(tabId, task) {
     if (!Number.isInteger(tabId) || tabId < 0) return Promise.reject(new Error("找不到当前标签页。"));
@@ -348,10 +367,509 @@ export function createController(api, { fetch: fetchImpl = globalThis.fetch } = 
       courseTitle,
       lessonTitle: currentLesson?.title || "",
       currentLiveId: liveId,
+      sourceOrigin,
       lessons: parsed.lessons,
       progress,
       prefs
     };
+  }
+
+  async function readBatch() {
+    return (await api.storage.session.get(BATCH_STORAGE_KEY))[BATCH_STORAGE_KEY] || null;
+  }
+
+  async function saveBatch(batch) {
+    if (!batch) {
+      await api.storage.session.remove(BATCH_STORAGE_KEY);
+      return;
+    }
+    batch.updatedAt = Date.now();
+    await api.storage.session.set({ [BATCH_STORAGE_KEY]: batch });
+  }
+
+  function formatBatch(batch) {
+    if (!batch) return null;
+    return {
+      ...batch,
+      summary: summarizeBatch(batch)
+    };
+  }
+
+  async function writeCourseManifest(batch) {
+    const current = buildCourseManifest(batch);
+    if (!current.lessons.length) return false;
+    const historyKey = `courseManifest:${batch.courseKey || batch.courseTitle || "default"}`;
+    let manifest = current;
+    try {
+      const stored = (await api.storage.local.get(historyKey))[historyKey];
+      if (stored && stored.courseTitle === current.courseTitle) {
+        manifest = mergeCourseManifests(stored, current);
+      }
+      await api.storage.local.set({ [historyKey]: manifest });
+    } catch { /* Fall back to current batch manifest if local storage fails. */ }
+    const url = encodeTextDataUrl("application/json", JSON.stringify(manifest, null, 2) + "\n");
+    const id = await api.downloads.download({
+      url,
+      filename: batch.manifestFilename,
+      conflictAction: "overwrite",
+      saveAs: false
+    });
+    if (Number.isInteger(id)) {
+      batch.manifestWritten = true;
+      batch.manifestDownloadId = id;
+      return true;
+    }
+    return false;
+  }
+
+  async function syncLessonDownloads(item) {
+    let anyInProgress = false;
+    let videoFailed = false;
+    let videoFailReason = "";
+    let videoForbid = false;
+    for (const dl of item.downloads || []) {
+      if (dl.kind !== "video" || !Number.isInteger(dl.downloadId)) continue;
+      try {
+        const [found] = await api.downloads.search({ id: dl.downloadId });
+        if (!found) {
+          if (dl.state !== "complete") {
+            dl.state = "interrupted";
+            dl.error = "NOT_FOUND";
+          }
+        } else {
+          dl.state = found.state;
+          dl.paused = !!found.paused;
+          dl.canResume = !!found.canResume;
+          dl.bytesReceived = Number(found.bytesReceived) || 0;
+          if (Number(found.totalBytes) > 0) dl.totalBytes = Number(found.totalBytes);
+          dl.error = found.error || "";
+        }
+      } catch { /* Keep previous state on transient search failure. */ }
+
+      if (dl.state === "in_progress") {
+        anyInProgress = true;
+      } else if (dl.state === "interrupted") {
+        videoFailed = true;
+        if (dl.error === "SERVER_FORBIDDEN" || dl.error === "SERVER_UNAUTHORIZED") videoForbid = true;
+        videoFailReason = dl.error === "USER_CANCELED"
+          ? "下载已在浏览器中被取消。"
+          : videoForbid
+            ? "视频链接签名已过期或无权限（403）。"
+            : `下载中断（${dl.error || "网络异常"}）。`;
+      }
+    }
+    return { anyInProgress, videoFailed, videoFailReason, videoForbid };
+  }
+
+  async function advanceBatchCore() {
+    const batch = await readBatch();
+    if (!batch || batch.state !== "running") return batch;
+
+    for (let guard = 0; guard < batch.items.length + 2; guard += 1) {
+      const active = batch.items.find((item) => item.status === "downloading");
+      if (active) {
+        const synced = await syncLessonDownloads(active);
+        if (synced.anyInProgress) {
+          await saveBatch(batch);
+          return batch;
+        }
+        if (synced.videoFailed) {
+          active.status = "failed";
+          active.error = synced.videoFailReason || "视频下载中断。";
+        } else {
+          active.status = "complete";
+          active.error = "";
+        }
+        await saveBatch(batch);
+      }
+
+      const next = batch.items.find((item) => item.status === "queued");
+      if (!next) {
+        batch.state = "completed";
+        batch.finishedAt = Date.now();
+        batch.error = "";
+        if (!batch.manifestWritten) {
+          try { await writeCourseManifest(batch); } catch { /* Non-fatal if manifest download fails. */ }
+        }
+        await saveBatch(batch);
+        return batch;
+      }
+
+      next.status = "resolving";
+      next.error = "";
+      await saveBatch(batch);
+
+      const raw = await fetchLessonHtml(batch.sourceTabId, batch.sourceOrigin, next.liveId);
+      if (!raw?.ok) {
+        if (raw?.reason === "login") {
+          next.status = "queued";
+          batch.state = "paused";
+          batch.error = "西电智课登录已过期，请刷新原回放页重新登录后点击“继续队列”。";
+          await saveBatch(batch);
+          return batch;
+        }
+        next.status = "failed";
+        next.error = raw?.error || "读取课次视频信息失败。";
+        await saveBatch(batch);
+        continue;
+      }
+
+      const parsed = parsePlayVideoHtml(raw.html, next.liveId);
+      if (!parsed.ok) {
+        if (parsed.reason === "login") {
+          next.status = "queued";
+          batch.state = "paused";
+          batch.error = "西电智课登录已过期，请刷新原回放页重新登录后点击“继续队列”。";
+          await saveBatch(batch);
+          return batch;
+        }
+        if (parsed.reason === "generating" || parsed.reason === "missing") {
+          next.status = "skipped";
+          next.error = parsed.error || "该课次暂无可用视频。";
+        } else {
+          next.status = "failed";
+          next.error = parsed.error || "解析课次视频失败。";
+        }
+        await saveBatch(batch);
+        continue;
+      }
+
+      let subtitleText = "";
+      if (batch.includeSubtitles) {
+        try {
+          const sub = await fetchLessonSubtitles(batch.sourceTabId, batch.sourceOrigin, next.liveId);
+          if (sub?.text) subtitleText = sub.text;
+        } catch { /* Subtitle absence is non-fatal. */ }
+      }
+
+      const downloads = [];
+      let startError = "";
+      for (let i = 0; i < parsed.media.length; i += 1) {
+        const media = parsed.media[i];
+        const suffix = streamFileSuffix(media, i, parsed.media.length);
+        const relativeFile = `${next.lessonPrefix}_${suffix}.mp4`;
+        const filename = `${batch.courseDir}/${relativeFile}`;
+        try {
+          const id = await api.downloads.download({
+            url: media.url,
+            filename,
+            conflictAction: "overwrite",
+            saveAs: false
+          });
+          if (!Number.isInteger(id)) throw new Error("下载未开始");
+          downloads.push({
+            kind: "video",
+            role: streamRoleKey(media),
+            label: media.label || suffix,
+            relativeFile,
+            filename,
+            downloadId: id,
+            state: "in_progress",
+            paused: false,
+            canResume: false,
+            bytesReceived: 0,
+            totalBytes: 0,
+            error: ""
+          });
+        } catch {
+          startError = `启动「${media.label || suffix}」下载失败。`;
+          break;
+        }
+      }
+
+      if (startError) {
+        for (const started of downloads) {
+          if (Number.isInteger(started.downloadId)) {
+            try { await api.downloads.cancel(started.downloadId); } catch { /* Ignore cleanup failure. */ }
+          }
+        }
+        next.downloads = [];
+        next.status = "failed";
+        next.error = startError;
+        await saveBatch(batch);
+        continue;
+      }
+
+      if (subtitleText) {
+        const subRelative = `${next.lessonPrefix}.vtt`;
+        const subFilename = `${batch.courseDir}/${subRelative}`;
+        try {
+          const subId = await api.downloads.download({
+            url: encodeTextDataUrl("text/vtt", subtitleText),
+            filename: subFilename,
+            conflictAction: "overwrite",
+            saveAs: false
+          });
+          if (Number.isInteger(subId)) {
+            downloads.push({
+              kind: "subtitle",
+              role: "",
+              label: "字幕",
+              relativeFile: subRelative,
+              filename: subFilename,
+              downloadId: subId,
+              state: "complete",
+              paused: false,
+              canResume: false,
+              bytesReceived: 0,
+              totalBytes: 0,
+              error: ""
+            });
+          }
+        } catch { /* Ignore subtitle save error. */ }
+      }
+
+      next.downloads = downloads;
+      next.status = "downloading";
+      await saveBatch(batch);
+      return batch;
+    }
+
+    return batch;
+  }
+
+  async function startCourseBatch(message) {
+    const rawIds = Array.isArray(message.liveIds) ? message.liveIds.map(String) : [];
+    const wantedSet = new Set(rawIds.filter((id) => /^\d{1,20}$/.test(id)));
+    if (!wantedSet.size) throw new Error("请先勾选要下载的课次。");
+
+    const playlist = await getPlaylist(message);
+    if (!playlist.supported || !playlist.lessons.length) {
+      throw new Error("当前页面尚未读取到课程目录，请先打开一节回放并重新识别。");
+    }
+
+    const selected = playlist.lessons.filter((lesson) => lesson.available && wantedSet.has(lesson.liveId));
+    if (!selected.length) throw new Error("所选课次当前不可下载。");
+
+    const batch = await enqueueBatch(async () => {
+      const existing = await readBatch();
+      if (existing && (existing.state === "running" || existing.state === "paused")) {
+        throw new Error("已有整门课下载任务正在进行，请先完成或取消当前队列。");
+      }
+
+      const tabState = Number.isInteger(message.tabId) ? await enqueue(message.tabId, () => read(message.tabId)) : null;
+      const customTitle = typeof message.courseTitle === "string" && message.courseTitle.trim()
+        ? message.courseTitle.trim()
+        : (tabState?.titleOverride || playlist.courseTitle || "课程录播");
+      const safeTitle = sanitizeName(customTitle, "课程录播", 60);
+      const totalCourseLessons = playlist.lessons.length;
+
+      const items = selected.map((lesson) => {
+        const names = buildLessonFileNames({
+          courseTitle: safeTitle,
+          index: lesson.index,
+          totalLessons: totalCourseLessons,
+          title: lesson.title
+        });
+        return {
+          liveId: lesson.liveId,
+          index: lesson.index,
+          seq: names.seq,
+          title: lesson.title,
+          lessonSlug: names.lessonSlug,
+          lessonPrefix: names.lessonPrefix,
+          outputStem: names.outputStem,
+          date: lesson.date || "",
+          shortDate: lesson.shortDate || "",
+          weekday: lesson.weekday || "",
+          timeRange: lesson.timeRange || "",
+          duration: lesson.duration || 0,
+          status: "queued",
+          error: "",
+          downloads: []
+        };
+      });
+
+      const created = {
+        id: crypto.randomUUID(),
+        courseKey: playlist.courseKey || "",
+        courseTitle: safeTitle,
+        courseDir: `西电智课/${safeTitle}`,
+        manifestFilename: `西电智课/${safeTitle}/course-manifest.json`,
+        sourceTabId: message.tabId,
+        sourceOrigin: playlist.sourceOrigin || "",
+        includeSubtitles: message.includeSubtitles !== false,
+        totalCourseLessons,
+        preferences: extractCourseExportPrefs(playlist.prefs, playlist.courseKey),
+        state: "running",
+        error: "",
+        manifestWritten: false,
+        manifestDownloadId: null,
+        startedAt: Date.now(),
+        updatedAt: Date.now(),
+        finishedAt: 0,
+        items
+      };
+      await saveBatch(created);
+      return advanceBatchCore();
+    });
+
+    return { ok: true, batch: formatBatch(batch) };
+  }
+
+  async function getCourseBatch() {
+    const batch = await enqueueBatch(async () => {
+      const existing = await readBatch();
+      if (!existing) return null;
+      if (existing.state === "running") return advanceBatchCore();
+      const active = existing.items.find((item) => item.status === "downloading");
+      if (active) {
+        await syncLessonDownloads(active);
+        await saveBatch(existing);
+      }
+      return existing;
+    });
+    return { ok: true, batch: formatBatch(batch) };
+  }
+
+  async function controlCourseBatch(action) {
+    if (!["pause", "resume", "cancel", "retry_failed", "clear", "export_manifest"].includes(action)) {
+      throw new Error("批量下载操作无效。");
+    }
+    const batch = await enqueueBatch(async () => {
+      const current = await readBatch();
+      if (!current) {
+        if (action === "clear") return null;
+        throw new Error("当前没有整门课下载任务。");
+      }
+
+      if (action === "pause") {
+        if (current.state === "running") {
+          current.state = "paused";
+          const active = current.items.find((item) => item.status === "downloading");
+          for (const dl of active?.downloads || []) {
+            if (dl.kind === "video" && Number.isInteger(dl.downloadId) && dl.state === "in_progress") {
+              try {
+                await api.downloads.pause(dl.downloadId);
+                dl.paused = true;
+              } catch { /* May have just finished. */ }
+            }
+          }
+          await saveBatch(current);
+        }
+        return current;
+      }
+
+      if (action === "resume") {
+        if (current.state === "paused") {
+          current.state = "running";
+          current.error = "";
+          const active = current.items.find((item) => item.status === "downloading");
+          if (active) {
+            await syncLessonDownloads(active);
+            let mustRestartLesson = false;
+            for (const dl of active.downloads || []) {
+              if (dl.kind !== "video" || !Number.isInteger(dl.downloadId)) continue;
+              if (dl.paused || (dl.state === "interrupted" && dl.canResume)) {
+                try {
+                  await api.downloads.resume(dl.downloadId);
+                  dl.paused = false;
+                  dl.state = "in_progress";
+                } catch {
+                  mustRestartLesson = true;
+                }
+              } else if (dl.state === "interrupted" && !dl.canResume) {
+                mustRestartLesson = true;
+              }
+            }
+            if (mustRestartLesson) {
+              for (const dl of active.downloads || []) {
+                if (dl.kind === "video" && Number.isInteger(dl.downloadId) && dl.state === "in_progress") {
+                  try { await api.downloads.cancel(dl.downloadId); } catch { /* Ignore cleanup failure. */ }
+                }
+              }
+              active.downloads = [];
+              active.status = "queued";
+              active.error = "";
+            }
+          }
+          await saveBatch(current);
+          return advanceBatchCore();
+        }
+        return current;
+      }
+
+      if (action === "cancel") {
+        for (const item of current.items) {
+          if (item.status === "downloading" || item.status === "resolving") {
+            for (const dl of item.downloads || []) {
+              if (dl.kind === "video" && Number.isInteger(dl.downloadId) && dl.state === "in_progress") {
+                try { await api.downloads.cancel(dl.downloadId); } catch { /* Ignore cleanup failure. */ }
+              }
+            }
+            item.status = "canceled";
+          } else if (item.status === "queued") {
+            item.status = "canceled";
+          }
+        }
+        current.state = "canceled";
+        current.error = "";
+        current.finishedAt = Date.now();
+        if (!current.manifestWritten && current.items.some((item) => item.status === "complete")) {
+          try { await writeCourseManifest(current); } catch { /* Ignore manifest write failure. */ }
+        }
+        await saveBatch(current);
+        return current;
+      }
+
+      if (action === "retry_failed") {
+        let resetCount = 0;
+        for (const item of current.items) {
+          if (item.status === "failed" || item.status === "canceled") {
+            item.status = "queued";
+            item.error = "";
+            item.downloads = [];
+            resetCount += 1;
+          }
+        }
+        if (!resetCount) throw new Error("没有需要重试的课次。");
+        current.state = "running";
+        current.error = "";
+        current.manifestWritten = false;
+        current.finishedAt = 0;
+        await saveBatch(current);
+        return advanceBatchCore();
+      }
+
+      if (action === "export_manifest") {
+        const wrote = await writeCourseManifest(current);
+        if (!wrote) throw new Error("暂无已下载完成的课次可导出清单。");
+        await saveBatch(current);
+        return current;
+      }
+
+      if (action === "clear") {
+        if (current.state === "running" || current.state === "paused") {
+          throw new Error("请先取消正在进行的下载任务。");
+        }
+        await saveBatch(null);
+        return null;
+      }
+
+      return current;
+    });
+
+    return { ok: true, batch: formatBatch(batch) };
+  }
+
+  async function downloadChanged(delta) {
+    if (!delta || !Number.isInteger(delta.id)) return;
+    if (!delta.state && !delta.paused) return;
+    await enqueueBatch(async () => {
+      const current = await readBatch();
+      if (!current) return;
+      const matched = current.items.some((item) => (item.downloads || []).some((dl) => dl.downloadId === delta.id));
+      if (!matched) return;
+      if (current.state === "running") {
+        await advanceBatchCore();
+      } else {
+        const active = current.items.find((item) => item.status === "downloading");
+        if (active) {
+          await syncLessonDownloads(active);
+          await saveBatch(current);
+        }
+      }
+    });
   }
 
   async function loadLesson(id, liveId) {
@@ -499,6 +1017,9 @@ export function createController(api, { fetch: fetchImpl = globalThis.fetch } = 
       case "GET_PLAYER": return playerData(message.id, !!message.refresh, !!message.auto);
       case "GET_PLAYLIST": return getPlaylist(message);
       case "LOAD_LESSON": return loadLesson(message.id, message.liveId);
+      case "START_COURSE_BATCH": return startCourseBatch(message);
+      case "GET_COURSE_BATCH": return getCourseBatch();
+      case "CONTROL_COURSE_BATCH": return controlCourseBatch(message.action);
       case "SAVE_PROGRESS": {
         const record = await progressStore.save({
           liveId: message.liveId,
@@ -596,5 +1117,5 @@ export function createController(api, { fetch: fetchImpl = globalThis.fetch } = 
     }
   }
 
-  return { dispatch, recordResponse, tabUpdated, tabRemoved };
+  return { dispatch, recordResponse, tabUpdated, tabRemoved, downloadChanged };
 }

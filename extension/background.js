@@ -21,3 +21,4 @@ chrome.webRequest.onHeadersReceived.addListener(
 
 chrome.tabs.onUpdated.addListener((tabId, changeInfo) => { void controller.tabUpdated(tabId, changeInfo).catch(() => {}); });
 chrome.tabs.onRemoved.addListener((tabId) => { void controller.tabRemoved(tabId).catch(() => {}); });
+chrome.downloads.onChanged.addListener((delta) => { void controller.downloadChanged(delta).catch(() => {}); });

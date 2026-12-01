@@ -17,6 +17,21 @@
   };
   const prefs = { autoPlayNext: true, rate: 1, volume: 1, captionsEnabled: true, audio: null, courses: {} };
   let currentLiveId = "12771543";
+  let mockBatch = params.has("batch") ? {
+    id: "demo-batch",
+    courseKey: "code:CS101",
+    courseTitle: "数据库系统",
+    courseDir: "西电智课/数据库系统",
+    state: "running",
+    error: "",
+    items: [
+      { liveId: "12771541", index: 1, seq: "01", title: lessons[0].title, status: "complete", downloads: [{ kind: "video", state: "complete", bytesReceived: 791215769, totalBytes: 791215769 }] },
+      { liveId: "12771542", index: 2, seq: "02", title: lessons[1].title, status: "downloading", downloads: [{ kind: "video", state: "in_progress", bytesReceived: 380000000, totalBytes: 980000000 }] },
+      { liveId: "12771543", index: 3, seq: "03", title: lessons[2].title, status: "queued", downloads: [] },
+      { liveId: "12771544", index: 4, seq: "04", title: lessons[3].title, status: "queued", downloads: [] }
+    ],
+    summary: { active: true, state: "running", total: 4, completed: 1, failed: 0, skipped: 0, queued: 2, activeLessonTitle: lessons[1].title, activeSeq: "02", bytesReceived: 1171215769, totalBytes: 1771215769 }
+  } : null;
   const makeMedia = (liveId) => [0, 1].map((index) => {
     const camera = `CloudIPC-demo-${liveId}-${index ? "b" : "a"}`;
     return {
@@ -37,6 +52,39 @@
         if (message.type === "GET_SUBTITLES") return { ok: true, text: "WEBVTT\n\n00:00.000 --> 00:02.000\n一朵花正在风中摇曳。\n\n00:02.000 --> 00:05.000\n镜头对准了花瓣。" };
         if (message.type === "GET_PLAYLIST") {
           return structuredClone({ ok: true, supported: true, courseKey: "code:CS101", courseTitle: state.courseTitle, currentLiveId, lessons, progress, prefs });
+        }
+        if (message.type === "GET_COURSE_BATCH") {
+          return structuredClone({ ok: true, batch: mockBatch });
+        }
+        if (message.type === "START_COURSE_BATCH") {
+          const picked = lessons.filter((item) => item.available && message.liveIds?.includes(item.liveId));
+          mockBatch = {
+            id: "demo-batch",
+            courseKey: "code:CS101",
+            courseTitle: message.courseTitle || state.courseTitle,
+            courseDir: `西电智课/${message.courseTitle || state.courseTitle}`,
+            state: "running",
+            error: "",
+            items: picked.map((item, idx) => ({
+              liveId: item.liveId,
+              index: item.index,
+              seq: String(item.index).padStart(2, "0"),
+              title: item.title,
+              status: idx === 0 ? "downloading" : "queued",
+              downloads: idx === 0 ? [{ kind: "video", state: "in_progress", bytesReceived: 320000000, totalBytes: 850000000 }] : []
+            })),
+            summary: { active: true, state: "running", total: picked.length, completed: 0, failed: 0, skipped: 0, queued: Math.max(0, picked.length - 1), activeLessonTitle: picked[0]?.title || "", activeSeq: picked[0] ? String(picked[0].index).padStart(2, "0") : "01", bytesReceived: 320000000, totalBytes: 850000000 }
+          };
+          return structuredClone({ ok: true, batch: mockBatch });
+        }
+        if (message.type === "CONTROL_COURSE_BATCH") {
+          if (mockBatch) {
+            if (message.action === "pause") mockBatch.state = "paused";
+            else if (message.action === "resume") mockBatch.state = "running";
+            else if (message.action === "cancel") mockBatch.state = "canceled";
+            else if (message.action === "clear") mockBatch = null;
+          }
+          return structuredClone({ ok: true, batch: mockBatch });
         }
         if (message.type === "LOAD_LESSON") {
           currentLiveId = message.liveId;
@@ -90,4 +138,9 @@
       }
     }
   };
+  if (params.has("course")) {
+    window.addEventListener("DOMContentLoaded", () => {
+      setTimeout(() => document.getElementById("tab-course")?.click(), 60);
+    });
+  }
 })();

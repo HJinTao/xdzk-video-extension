@@ -63,7 +63,8 @@ export function createApi({ url = pageUrl } = {}) {
       },
       async pause(id) { jobs.get(id).paused = true; },
       async resume(id) { jobs.get(id).paused = false; jobs.get(id).state = "in_progress"; },
-      async cancel(id) { Object.assign(jobs.get(id), { state: "interrupted", error: "USER_CANCELED" }); }
+      async cancel(id) { Object.assign(jobs.get(id), { state: "interrupted", error: "USER_CANCELED" }); },
+      onChanged: { addListener() {}, removeListener() {} }
     }
   };
   return { api, session, local, jobs, downloadCalls, createdTabs };
