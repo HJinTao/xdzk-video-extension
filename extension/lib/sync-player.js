@@ -220,6 +220,7 @@ export class SyncPlayer {
   }
 
   seek(value) {
+    if (this.destroyed) return;
     const range = this.range();
     const time = range ? Math.max(range.start, Math.min(value, range.end)) : Math.max(0, value);
     if (this.videos.length === 2 && this.leaderHandedOff && this.audio >= 0 && this.isActiveAt(this.audio, time)) {
@@ -267,6 +268,7 @@ export class SyncPlayer {
   }
 
   setRate(value) {
+    if (this.destroyed) return;
     if (!Number.isFinite(value) || value < MIN_RATE || value > MAX_RATE) return;
     this.rate = value;
     this.videos.forEach((_, index) => this.setElementRate(index, value));
@@ -274,6 +276,7 @@ export class SyncPlayer {
   }
 
   setOffset(value) {
+    if (this.destroyed) return;
     if (!Number.isFinite(value) || Math.abs(value) > 86400) return;
     const time = this.time();
     this.offset = value;
@@ -285,6 +288,7 @@ export class SyncPlayer {
   }
 
   setAudio(index) {
+    if (this.destroyed) return;
     if (index !== -1 && (index < 0 || index >= this.videos.length)) return;
     this.audio = index;
     if (index >= 0 && this.leader !== index && this.isActiveAt(index)) {
@@ -335,6 +339,7 @@ export class SyncPlayer {
   }
 
   pause() {
+    if (this.destroyed) return;
     this.generation += 1;
     this.wantPlaying = false;
     this.buffering.clear();

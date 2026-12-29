@@ -14,12 +14,30 @@
   const videoHost = "kdlbptvideo.xidian.edu.cn";
   const pageMedia = () => {
     const media = [];
+    const stripAuth = (href) => {
+      try {
+        const u = new URL(href);
+        u.hash = "";
+        for (const k of [...u.searchParams.keys()]) if (k.toLowerCase() === "auth_key") u.searchParams.delete(k);
+        u.searchParams.sort();
+        return u.href;
+      } catch { return ""; }
+    };
+    const dateFolderOf = (href) => {
+      try {
+        const parts = new URL(href).pathname.split("/").filter(Boolean);
+        return parts.find((part) => /^20\d{6}$/.test(part)) || "";
+      } catch { return ""; }
+    };
     const add = (value, attributes = {}) => {
       if (!value) return false;
       try {
         const url = new URL(value, location.href);
         if (!["http:", "https:"].includes(url.protocol) || url.hostname !== videoHost || !/\.mp4$/i.test(url.pathname)) return false;
-        if (!media.some((item) => item.url === url.href)) media.push({ url: url.href, ...attributes });
+        const keyStr = stripAuth(url.href);
+        if (!media.some((item) => item.url === url.href || (keyStr && stripAuth(item.url) === keyStr))) {
+          media.push({ url: url.href, ...attributes });
+        }
         return true;
       } catch { return false; }
     };
@@ -40,15 +58,6 @@
       if (typeof value !== "string") return "";
       const trimmed = value.trim().replace(/\\\//g, "/").replace(/&amp;/gi, "&");
       return trimmed.startsWith("//") ? `https:${trimmed}` : trimmed;
-    };
-    const stripAuth = (href) => {
-      try {
-        const u = new URL(href);
-        u.hash = "";
-        for (const k of [...u.searchParams.keys()]) if (k.toLowerCase() === "auth_key") u.searchParams.delete(k);
-        u.searchParams.sort();
-        return u.href;
-      } catch { return ""; }
     };
     const extractBalancedObject = (text, startIndex) => {
       let depth = 0, inString = false, escaped = false;
@@ -123,9 +132,23 @@
       }
       return found;
     };
-    // Also recover already requested sources when the extension was installed mid-playback.
-    if (!media.length) for (const entry of performance.getEntriesByType("resource")) {
-      if ((entry.startTime || 0) >= resourceCutoff) add(entry.name);
+    // Also recover already requested sources when the extension was installed mid-playback
+    // or when one camera element loaded dynamically without exposing infostr.
+    if (media.length < 2) {
+      const entries = performance.getEntriesByType("resource");
+      const activeDates = new Set(media.map((item) => dateFolderOf(item.url)).filter(Boolean));
+      for (let i = entries.length - 1; i >= 0 && media.length < 2; i -= 1) {
+        const entry = entries[i];
+        if ((entry.startTime || 0) < resourceCutoff || !entry?.name) continue;
+        try {
+          const url = new URL(entry.name, location.href);
+          if (!["http:", "https:"].includes(url.protocol) || url.hostname !== videoHost || !/\.mp4$/i.test(url.pathname)) continue;
+          const candidateDate = dateFolderOf(url.href);
+          if (activeDates.size && candidateDate && !activeDates.has(candidateDate)) continue;
+          const before = media.length;
+          if (add(url.href) && media.length > before && candidateDate) activeDates.add(candidateDate);
+        } catch { /* Ignore invalid resource URL. */ }
+      }
     }
     // Recover signed sources from inline playVideo2Keda infostr when video elements have not
     // populated src yet (or when only one camera of the same lesson has started playing).
@@ -169,7 +192,7 @@
     const now = performance.now();
     // Avoid triggering synchronous innerText layout reflows on every playback DOM mutation.
     if (force || (!hasCourseText && (lastTextReadAt === 0 || now - lastTextReadAt >= 1500))) {
-      cachedHeadings = [...document.querySelectorAll("h1, h2")].slice(0, 8).map((node) => node.textContent.trim());
+      cachedHeadings = [...document.querySelectorAll("h1, h2")].slice(0, 8).map((node) => (node.textContent || "").trim());
       cachedPageText = (document.body?.innerText || document.body?.textContent || "").slice(0, 10000);
       lastTextReadAt = now;
       hasCourseText = /课程\s*[：:]/.test(cachedPageText);

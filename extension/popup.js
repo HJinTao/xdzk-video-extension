@@ -127,6 +127,7 @@ async function loadCoursePlaylist(liveId, force = false) {
     }
   } catch (error) {
     if (!isAlive()) return;
+    playlistLoadedFor = "";
     playlistError = error?.message || "读取课程目录失败，请确认回放页已登录。";
     if (!courseData && chip) chip.hidden = true;
   } finally {
@@ -220,7 +221,7 @@ function renderBatchBanner() {
   }
   banner.hidden = false;
   const summary = courseBatch.summary || { total: courseBatch.items.length, completed: 0, failed: 0, skipped: 0, activeLessonTitle: "", activeSeq: "" };
-  const doneCount = summary.completed + summary.skipped;
+  const doneCount = summary.completed + summary.failed + summary.skipped;
   const total = Math.max(1, summary.total);
   const activeItem = courseBatch.items.find((item) => item.status === "downloading" || item.status === "resolving");
   let activeFraction = 0;
@@ -442,7 +443,13 @@ async function persistTitle() {
   if (!titleDirty) return;
   const value = $input("course-name").value;
   titleDirty = false;
-  savingTitle = send("SET_TITLE", { value }).then(render).finally(() => { savingTitle = null; });
+  savingTitle = send("SET_TITLE", { value })
+    .then(render)
+    .catch((err) => {
+      titleDirty = true;
+      throw err;
+    })
+    .finally(() => { savingTitle = null; });
   await savingTitle;
 }
 
@@ -455,7 +462,7 @@ function updateProgress(card, media) {
   status.hidden = !item;
   error.hidden = true;
   button.disabled = item?.state === "in_progress";
-  button.textContent = item?.state === "complete" ? "再次下载 ↓" : item?.state === "in_progress" ? "下载中…" : "下载视频 ↓";
+  button.textContent = item?.state === "complete" ? "再次下载" : item?.state === "in_progress" ? "下载中…" : "下载视频";
   if (item) {
     const total = item.totalBytes > 0 ? item.totalBytes : media.size;
     const percentage = total > 0 ? Math.min(100, Math.max(0, item.bytesReceived / total * 100)) : 0;
@@ -547,6 +554,12 @@ function render(next) {
   state = next;
   $("workspace").hidden = !next.supported;
   $("unsupported").hidden = next.supported;
+  const headerPill = $("header-pill");
+  if (headerPill) {
+    const pillState = !next.supported ? "unsupported" : next.media.length ? "ready" : "waiting";
+    headerPill.dataset.state = pillState;
+    headerPill.textContent = pillState === "unsupported" ? "非回放页" : pillState === "ready" ? "已就绪" : "等待识别";
+  }
   syncPolling();
   if (!next.supported) return;
   if (!titleDirty && document.activeElement !== $("course-name")) $input("course-name").value = next.courseTitle;
@@ -693,7 +706,10 @@ $("batch-cancel-clear").addEventListener("click", () => {
 });
 $("copy-merge-cmd").addEventListener("click", async () => {
   const inputVal = $input("course-name").value.trim();
-  const effectiveTitle = courseBatch?.courseTitle ||
+  const batchMatchesCourse = !!courseBatch && (!courseData || (courseData.courseKey
+    ? courseBatch.courseKey === courseData.courseKey
+    : (!courseBatch.courseKey || courseBatch.courseTitle === courseData.courseTitle)));
+  const effectiveTitle = (batchMatchesCourse ? courseBatch?.courseTitle : "") ||
     (inputVal && inputVal !== "课程录播" ? inputVal : "") ||
     courseData?.courseTitle ||
     inputVal ||

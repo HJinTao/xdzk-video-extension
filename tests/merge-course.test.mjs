@@ -315,3 +315,63 @@ test("end-to-end FFmpeg merge produces 2K video, external SRT, burned subtitles 
     await rm(dir, { recursive: true, force: true });
   }
 });
+
+test("discoverCourseTasks handles streams-only dual-camera manifests and generic 画面_1 + 4-digit filenames with .vtt subtitles", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "xdzk-discover-streams-"));
+  try {
+    // Manifest entry with streams-only (no files.slide / files.classroom)
+    await writeFile(join(dir, "01_第1周_周一_画面_1.mp4"), "dummy");
+    await writeFile(join(dir, "01_第1周_周一_画面_2.mp4"), "dummy");
+    await writeFile(join(dir, "01_第1周_周一.vtt"), "WEBVTT\n\n00:00.000 --> 00:01.000\n第一讲");
+
+    // Unlisted 画面_1 / 画面_2 pair with .vtt and 4-digit sequence number
+    await writeFile(join(dir, "02_第1周_周三_画面_1.mp4"), "dummy");
+    await writeFile(join(dir, "02_第1周_周三_画面_2.mp4"), "dummy");
+    await writeFile(join(dir, "02_第1周_周三.vtt"), "WEBVTT\n\n00:00.000 --> 00:01.000\n第二讲");
+    await writeFile(join(dir, "1001_第10周_周五_画面_1.mp4"), "dummy");
+    await writeFile(join(dir, "1001_第10周_周五_画面_2.mp4"), "dummy");
+    await writeFile(join(dir, "1001_第10周_周五.vtt"), "WEBVTT\n\n00:00.000 --> 00:01.000\n千讲");
+
+    await writeFile(join(dir, "course-manifest.json"), JSON.stringify({
+      version: 1,
+      courseTitle: "信号与系统",
+      totalLessons: 3,
+      lessons: [{
+        index: 1,
+        seq: "01",
+        title: "第 1 周 周一",
+        outputStem: "01_信号与系统_第1周_周一",
+        streams: [
+          { label: "画面 1", file: "01_第1周_周一_画面_1.mp4" },
+          { label: "画面 2", file: "01_第1周_周一_画面_2.mp4" }
+        ],
+        files: {
+          subtitle: "01_第1周_周一.vtt"
+        }
+      }]
+    }));
+
+    const result = await discoverCourseTasks(dir);
+    assert.equal(result.tasks.length, 3);
+
+    assert.equal(result.tasks[0].index, 1);
+    assert.ok(result.tasks[0].slidePath.endsWith("01_第1周_周一_画面_1.mp4"));
+    assert.ok(result.tasks[0].classroomPath.endsWith("01_第1周_周一_画面_2.mp4"));
+    assert.ok(result.tasks[0].subtitlePath.endsWith("01_第1周_周一.vtt"));
+
+    assert.equal(result.tasks[1].index, 2);
+    assert.equal(result.tasks[1].title, "第1周_周三");
+    assert.ok(result.tasks[1].slidePath.endsWith("02_第1周_周三_画面_1.mp4"));
+    assert.ok(result.tasks[1].classroomPath.endsWith("02_第1周_周三_画面_2.mp4"));
+    assert.ok(result.tasks[1].subtitlePath.endsWith("02_第1周_周三.vtt"));
+
+    assert.equal(result.tasks[2].index, 1001);
+    assert.equal(result.tasks[2].seq, "1001");
+    assert.equal(result.tasks[2].title, "第10周_周五");
+    assert.ok(result.tasks[2].slidePath.endsWith("1001_第10周_周五_画面_1.mp4"));
+    assert.ok(result.tasks[2].classroomPath.endsWith("1001_第10周_周五_画面_2.mp4"));
+    assert.ok(result.tasks[2].subtitlePath.endsWith("1001_第10周_周五.vtt"));
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});

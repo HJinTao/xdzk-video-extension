@@ -496,3 +496,30 @@ test("seeking past shorter stream end during pending play ignores AbortError, an
   assert.equal(details[0].kind, "play");
   assert.equal(details[0].recoverable, true);
 });
+
+test("post-destroy calls to seek, setRate, setOffset, setAudio and pause do not emit onState or throw", async () => {
+  let stateCalls = 0;
+  const { videos, engine } = setup({
+    onState: () => { stateCalls += 1; }
+  });
+  await engine.play();
+  await flush();
+  videos[0].position = 25;
+  videos[1].position = 25;
+
+  engine.destroy();
+  const countAfterDestroy = stateCalls;
+
+  assert.doesNotThrow(() => {
+    engine.seek(60);
+    engine.setRate(2);
+    engine.setOffset(-4);
+    engine.setAudio(1);
+    engine.pause();
+  });
+  await flush();
+
+  assert.equal(stateCalls, countAfterDestroy);
+  assert.equal(videos[0].position, 25);
+  assert.equal(videos[0].playbackRate, 1);
+});

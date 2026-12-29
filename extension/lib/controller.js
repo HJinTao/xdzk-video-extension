@@ -506,18 +506,28 @@ export function createController(api, { fetch: fetchImpl = globalThis.fetch } = 
       const active = batch.items.find((item) => item.status === "downloading");
       if (active) {
         const synced = await syncLessonDownloads(active);
-        if (synced.anyInProgress) {
-          await saveBatch(batch);
-          return batch;
-        }
         if (synced.videoFailed) {
+          if (synced.anyInProgress) {
+            for (const dl of active.downloads || []) {
+              if (dl.kind === "video" && Number.isInteger(dl.downloadId) && dl.state === "in_progress") {
+                try { await api.downloads.cancel(dl.downloadId); } catch { /* Ignore cleanup failure. */ }
+                dl.state = "interrupted";
+                dl.paused = false;
+                dl.error = "USER_CANCELED";
+              }
+            }
+          }
           active.status = "failed";
           active.error = synced.videoFailReason || "视频下载中断。";
+          await saveBatch(batch);
+        } else if (synced.anyInProgress) {
+          await saveBatch(batch);
+          return batch;
         } else {
           active.status = "complete";
           active.error = "";
+          await saveBatch(batch);
         }
-        await saveBatch(batch);
       }
 
       const next = batch.items.find((item) => item.status === "queued");
@@ -966,7 +976,7 @@ export function createController(api, { fetch: fetchImpl = globalThis.fetch } = 
       const currentLiveId = payload.currentLiveId || payload.liveId || "";
       const previousSig = maxSignature(payload.media);
       const latest = currentLiveId && currentLiveId !== payload.liveId ? null : await view(payload.sourceTabId);
-      const sameLesson = !currentLiveId || !latest?.liveId || latest.liveId === currentLiveId;
+      const sameLesson = !currentLiveId || latest?.liveId === currentLiveId;
       const hasFresherSig = !!(latest?.supported && sameLesson && latest.media.length >= 1 && maxSignature(latest.media) > previousSig);
       const hasMoreStreams = !auto && !!(latest?.supported && sameLesson && latest.media.length > payload.media.length);
       const latestHasFresher = hasFresherSig || hasMoreStreams;

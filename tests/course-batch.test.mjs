@@ -300,3 +300,47 @@ test("course batch queue recovers orphaned resolving lessons after service-worke
   assert.equal(resumed.batch.state, "running");
   assert.equal(resumed.batch.items[1].status, "downloading", "orphaned resolving lesson must be recovered instead of skipped");
 });
+
+test("dual-stream batch download cancels in-progress peer when one stream fails and advances queue", async () => {
+  const { api, jobs, downloadCalls } = createApi({ url: "http://newes.chaoxing.com/xidianpj/frontLive/playVideo2Keda?liveId=101" });
+  const canceledIds = [];
+  const origCancel = api.downloads.cancel.bind(api.downloads);
+  api.downloads.cancel = async (id) => {
+    canceledIds.push(id);
+    return origCancel(id);
+  };
+  api.scripting.executeScript = async ({ func, args }) => {
+    if (func.name === "fetchCoursePlaylistInPage") return [{ result: { ok: true, items: sampleLessonsRaw.slice(0, 2) } }];
+    if (func.name === "fetchLessonPageInPage") return [{ result: { ok: true, html: makePlayVideoHtml(args[0]) } }];
+    return [{ result: { failed: false } }];
+  };
+
+  const controller = createController(api);
+  await controller.dispatch({
+    type: "PAGE_SNAPSHOT",
+    snapshot: { ...snapshot, url: "http://newes.chaoxing.com/xidianpj/frontLive/playVideo2Keda?liveId=101" }
+  }, pageSender);
+
+  await controller.dispatch({
+    type: "START_COURSE_BATCH",
+    tabId: 1,
+    liveIds: ["101", "102"],
+    includeSubtitles: false
+  }, popupSender);
+  assert.equal(downloadCalls.length, 2);
+
+  // Stream 1 (id 1) fails with SERVER_FORBIDDEN while stream 2 (id 2) is still in_progress.
+  Object.assign(jobs.get(1), { state: "interrupted", error: "SERVER_FORBIDDEN", canResume: false });
+  await controller.downloadChanged({ id: 1, state: { current: "interrupted" } });
+
+  assert.deepEqual(canceledIds, [2]);
+  assert.equal(jobs.get(2).state, "interrupted");
+  assert.equal(jobs.get(2).error, "USER_CANCELED");
+
+  const state = (await controller.dispatch({ type: "GET_COURSE_BATCH" }, popupSender)).batch;
+  assert.equal(state.items[0].status, "failed");
+  assert.equal(state.items[0].downloads[1].state, "interrupted");
+  assert.equal(state.items[0].downloads[1].error, "USER_CANCELED");
+  assert.equal(state.items[1].status, "downloading");
+  assert.equal(downloadCalls.length, 4);
+});

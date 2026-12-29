@@ -16,6 +16,32 @@ const $ = (id) => document.getElementById(id);
 const videos = [/** @type {HTMLVideoElement} */ ($("video-0")), /** @type {HTMLVideoElement} */ ($("video-1"))];
 const id = new URL(location.href).searchParams.get("id");
 const IDLE_RESYNC_MS = 30_000;
+const THEME_STORAGE_KEY = "xdzk:player-theme";
+
+function readStoredTheme() {
+  try {
+    return window.localStorage?.getItem(THEME_STORAGE_KEY) === "dark" ? "dark" : "light";
+  } catch {
+    return "light";
+  }
+}
+
+function applyTheme(theme, persist = false) {
+  const next = theme === "dark" ? "dark" : "light";
+  document.documentElement.dataset.theme = next;
+  const toggleBtn = $("toggle-theme");
+  const label = $("theme-label");
+  if (toggleBtn) {
+    toggleBtn.setAttribute("aria-pressed", String(next === "dark"));
+    toggleBtn.title = next === "dark" ? "切换为浅色看课模式" : "切换为深色剧场模式";
+  }
+  if (label) label.textContent = next === "dark" ? "浅色看课" : "深色剧场";
+  if (persist) {
+    try { window.localStorage?.setItem(THEME_STORAGE_KEY, next); } catch { /* Ignore storage quota/privacy restrictions. */ }
+  }
+}
+
+applyTheme(readStoredTheme(), false);
 
 let engine;
 let media = [];
@@ -411,7 +437,9 @@ function stateChanged(state) {
   for (const name of ["play", "back", "forward", "timeline"]) {
     /** @type {HTMLButtonElement | HTMLInputElement} */ ($(name)).disabled = !ready;
   }
-  $("play").textContent = state.playing ? "暂停" : "播放";
+  const playBtn = /** @type {HTMLButtonElement} */ ($("play"));
+  playBtn.textContent = state.playing ? "暂停" : "播放";
+  playBtn.dataset.playing = String(!!state.playing);
   const status = singleMode
     ? (state.buffering ? "缓冲中" : !ready ? "等待视频就绪" : state.playing ? "单画面播放中" : "单画面已就绪")
     : (state.buffering ? "缓冲中，等待两路画面" : !ready ? "等待两路视频就绪或时间重叠" : state.playing ? "两路同步播放中" : "两路已同步");
@@ -505,7 +533,9 @@ async function autoRefreshSources({
     message(error?.message || fallbackMessage || "自动续签视频源失败，请刷新原回放页面后重试。", { actions });
   } finally {
     autoRefreshing = false;
-    /** @type {HTMLButtonElement} */ ($("refresh")).disabled = false;
+    if (gen === recoveryGeneration && !switchingLesson && !fetchingLesson) {
+      /** @type {HTMLButtonElement} */ ($("refresh")).disabled = false;
+    }
   }
 }
 
@@ -612,6 +642,7 @@ function loadPair({ preserve = false, resumeAt = 0, relativeToRange = false, aut
   pendingStart = null;
   wasPlaying = false;
   lastSavedTime = -1;
+  if (!preserve) lastProgressSavedAt = 0;
   engine?.destroy();
   engine = null;
   setScreenMode(media.length === 1);
@@ -751,19 +782,22 @@ function populateSources(nextMedia, { keepSelection = false } = {}) {
 
 async function switchLesson(targetLiveId, { autoplay = true } = {}) {
   if (switchingLesson || !targetLiveId) return;
-  loadGeneration += 1;
-  playlist.cancelCountdown();
-  cancelScheduledRecovery({ resetAttempts: true });
-  clearLoadIntent();
-  await persistProgress({ force: true });
+  const gen = ++loadGeneration;
   switchingLesson = true;
   fetchingLesson = true;
   playlist.setSwitching(true);
+  /** @type {HTMLButtonElement} */ ($("refresh")).disabled = true;
   playlist.render();
+  playlist.cancelCountdown();
+  cancelScheduledRecovery({ resetAttempts: true });
+  clearLoadIntent();
   const target = playlist.lessons.find((item) => item.liveId === targetLiveId);
   message(`正在加载${target ? `第 ${target.index} 讲 · ${target.title}` : "新课次"}…`);
   try {
+    await persistProgress({ force: true });
+    if (gen !== loadGeneration) return;
     const result = await chrome.runtime.sendMessage({ type: "LOAD_LESSON", id, liveId: targetLiveId });
+    if (gen !== loadGeneration) return;
     if (!result?.ok) {
       const err = /** @type {Error & { reason?: string }} */ (new Error(result?.error || "切换课次失败，请重试。"));
       if (result?.reason) err.reason = result.reason;
@@ -789,6 +823,7 @@ async function switchLesson(targetLiveId, { autoplay = true } = {}) {
     playlist.updateHeading(result.lessonTitle || "");
     if (resumeAt > 0) message(`已恢复到上次观看位置 ${formatClock(resumeAt)}`);
   } catch (error) {
+    if (gen !== loadGeneration) return;
     const reason = error?.reason || "";
     const actions = buildFailureActions({
       reason,
@@ -797,11 +832,14 @@ async function switchLesson(targetLiveId, { autoplay = true } = {}) {
     });
     message(error.message || "切换课次失败，请重试。", { actions });
   } finally {
-    fetchingLesson = false;
-    switchingLesson = false;
-    playlist.setSwitching(false);
-    playlist.render();
-    playlist.scrollCurrentIntoView();
+    if (gen === loadGeneration) {
+      fetchingLesson = false;
+      switchingLesson = false;
+      playlist.setSwitching(false);
+      /** @type {HTMLButtonElement} */ ($("refresh")).disabled = false;
+      playlist.render();
+      playlist.scrollCurrentIntoView();
+    }
   }
 }
 
@@ -873,6 +911,7 @@ async function loadPlaylist({ showErrors = false } = {}) {
 }
 
 async function load({ refresh = false, autoplay = false, resumeAt = 0, relativeToRange = false } = {}) {
+  if (refresh && switchingLesson) return;
   const gen = ++loadGeneration;
   /** @type {HTMLButtonElement} */ ($("refresh")).disabled = true;
   if (refresh) {
@@ -1002,6 +1041,9 @@ for (let index = 0; index < 2; index++) $("source-" + index).addEventListener("c
 $("refresh").addEventListener("click", () => { void load({ refresh: true }); });
 $("swap-views").addEventListener("click", () => setPrimary(1 - primary));
 $("toggle-review").addEventListener("click", (event) => showReview($("review").hidden, { focus: !focusGuard.isPointerEvent(event) }));
+$("toggle-theme")?.addEventListener("click", () => {
+  applyTheme(document.documentElement.dataset.theme === "dark" ? "light" : "dark", true);
+});
 $("toggle-captions").addEventListener("click", toggleCaptions);
 $("close-review").addEventListener("click", (event) => showReview(false, { focus: !focusGuard.isPointerEvent(event) }));
 $("review-source").addEventListener("change", () => selectReview(Number(/** @type {HTMLSelectElement} */ ($("review-source")).value)));

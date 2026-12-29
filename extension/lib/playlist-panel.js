@@ -89,17 +89,80 @@ export function bindPlaylistPanel(doc, {
     if (active && typeof active.scrollIntoView === "function") active.scrollIntoView({ block: "nearest" });
   }
 
+  function matchesFilter(lesson, record = progressMap[lesson.liveId]) {
+    const status = computeWatchStatus(record);
+    if (filter === "watched") return status === "watched";
+    if (filter === "unwatched") return lesson.available && status !== "watched";
+    return true;
+  }
+
+  function updateLessonRow(li, lesson, record) {
+    const meta = lessonStatusMeta(lesson, record);
+    const isCurrent = lesson.liveId === currentLiveId;
+    li.dataset.status = meta.status;
+    li.dataset.current = String(isCurrent);
+
+    const selectBtn = /** @type {HTMLButtonElement | null} */ (li.querySelector(".lesson-select"));
+    if (selectBtn) {
+      selectBtn.disabled = switching || !lesson.available;
+      if (isCurrent) selectBtn.setAttribute("aria-current", "true");
+      else selectBtn.removeAttribute("aria-current");
+
+      const top = selectBtn.querySelector(".lesson-top");
+      if (top) {
+        let nowTag = top.querySelector(".lesson-now");
+        if (isCurrent && !nowTag) {
+          nowTag = doc.createElement("span");
+          nowTag.className = "lesson-now";
+          nowTag.textContent = "当前";
+          top.append(nowTag);
+        } else if (!isCurrent && nowTag) {
+          nowTag.remove();
+        }
+      }
+
+      const stateSpan = selectBtn.querySelector(".lesson-state");
+      if (stateSpan) {
+        stateSpan.className = `lesson-state state-${meta.status}`;
+        stateSpan.textContent = meta.badge;
+      }
+
+      let bar = selectBtn.querySelector(".lesson-progress");
+      if (meta.percent > 0 && lesson.available) {
+        if (!bar) {
+          bar = doc.createElement("div");
+          bar.className = "lesson-progress";
+          const fill = doc.createElement("span");
+          bar.append(fill);
+          selectBtn.append(bar);
+        }
+        const fill = /** @type {HTMLElement | null} */ (bar.firstElementChild);
+        if (fill) fill.style.width = `${meta.percent}%`;
+      } else if (bar) {
+        bar.remove();
+      }
+    }
+
+    const markBtn = /** @type {HTMLButtonElement | null} */ (li.querySelector(".lesson-mark"));
+    if (markBtn) {
+      const isWatched = meta.status === "watched";
+      if (markBtn.getAttribute("aria-pressed") !== String(isWatched)) {
+        markBtn.setAttribute("aria-pressed", String(isWatched));
+        markBtn.title = isWatched ? "标记为未看" : "标记为已看";
+        markBtn.innerHTML = isWatched
+          ? '<svg viewBox="0 0 24 24" class="icon" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="m8.5 12.2 2.3 2.3 4.8-5"/></svg>'
+          : '<svg viewBox="0 0 24 24" class="icon" aria-hidden="true"><circle cx="12" cy="12" r="9"/></svg>';
+        markBtn.setAttribute("aria-label", `${lesson.title}${isWatched ? "，标记为未看" : "，标记为已看"}`);
+      }
+    }
+  }
+
   function render() {
     updateNav();
     updateHeading();
     const list = $("playlist-list");
     list.replaceChildren();
-    const visible = lessons.filter((lesson) => {
-      const status = computeWatchStatus(progressMap[lesson.liveId]);
-      if (filter === "watched") return status === "watched";
-      if (filter === "unwatched") return lesson.available && status !== "watched";
-      return true;
-    });
+    const visible = lessons.filter((lesson) => matchesFilter(lesson));
     if (!visible.length) {
       $("playlist-status").textContent = lessons.length ? "当前筛选条件下没有课次。" : "未获取到同课程目录。";
       $("playlist-status").hidden = false;
@@ -108,19 +171,13 @@ export function bindPlaylistPanel(doc, {
     $("playlist-status").hidden = true;
     for (const lesson of visible) {
       const record = progressMap[lesson.liveId];
-      const meta = lessonStatusMeta(lesson, record);
-      const isCurrent = lesson.liveId === currentLiveId;
       const li = doc.createElement("li");
       li.className = "playlist-item";
       li.dataset.liveId = lesson.liveId;
-      li.dataset.status = meta.status;
-      li.dataset.current = String(isCurrent);
 
       const selectBtn = doc.createElement("button");
       selectBtn.type = "button";
       selectBtn.className = "lesson-select";
-      selectBtn.disabled = switching || !lesson.available;
-      if (isCurrent) selectBtn.setAttribute("aria-current", "true");
 
       const top = doc.createElement("div");
       top.className = "lesson-top";
@@ -131,12 +188,6 @@ export function bindPlaylistPanel(doc, {
       title.className = "lesson-title";
       title.textContent = lesson.title;
       top.append(ord, title);
-      if (isCurrent) {
-        const nowTag = doc.createElement("span");
-        nowTag.className = "lesson-now";
-        nowTag.textContent = "当前";
-        top.append(nowTag);
-      }
 
       const sub = doc.createElement("div");
       sub.className = "lesson-meta";
@@ -144,19 +195,10 @@ export function bindPlaylistPanel(doc, {
       const scheduleSpan = doc.createElement("span");
       scheduleSpan.textContent = schedule || "录播回放";
       const stateSpan = doc.createElement("span");
-      stateSpan.className = `lesson-state state-${meta.status}`;
-      stateSpan.textContent = meta.badge;
+      stateSpan.className = "lesson-state";
       sub.append(scheduleSpan, stateSpan);
 
       selectBtn.append(top, sub);
-      if (meta.percent > 0 && lesson.available) {
-        const bar = doc.createElement("div");
-        bar.className = "lesson-progress";
-        const fill = doc.createElement("span");
-        fill.style.width = `${meta.percent}%`;
-        bar.append(fill);
-        selectBtn.append(bar);
-      }
       selectBtn.addEventListener("click", () => onSelectLesson(lesson.liveId));
 
       li.append(selectBtn);
@@ -164,16 +206,10 @@ export function bindPlaylistPanel(doc, {
         const markBtn = doc.createElement("button");
         markBtn.type = "button";
         markBtn.className = "lesson-mark";
-        const isWatched = meta.status === "watched";
-        markBtn.setAttribute("aria-pressed", String(isWatched));
-        markBtn.title = isWatched ? "标记为未看" : "标记为已看";
-        markBtn.innerHTML = isWatched
-          ? '<svg viewBox="0 0 24 24" class="icon" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="m8.5 12.2 2.3 2.3 4.8-5"/></svg>'
-          : '<svg viewBox="0 0 24 24" class="icon" aria-hidden="true"><circle cx="12" cy="12" r="9"/></svg>';
-        markBtn.setAttribute("aria-label", `${lesson.title}${isWatched ? "，标记为未看" : "，标记为已看"}`);
         markBtn.addEventListener("click", () => onToggleWatched(lesson.liveId));
         li.append(markBtn);
       }
+      updateLessonRow(li, lesson, record);
       list.append(li);
     }
   }
@@ -263,7 +299,21 @@ export function bindPlaylistPanel(doc, {
     setProgressMap(next) { progressMap = next && typeof next === "object" ? next : {}; },
     setProgressRecord(liveId, record) {
       progressMap[liveId] = record;
-      if (lessons.length) render();
+      if (!lessons.length) return;
+      const lesson = lessons.find((item) => item.liveId === liveId);
+      if (!lesson) {
+        render();
+        return;
+      }
+      const list = $("playlist-list");
+      const existingRow = [...list.children].find((el) => /** @type {HTMLElement} */ (el).dataset?.liveId === liveId);
+      const shouldBeVisible = matchesFilter(lesson, record);
+      if (Boolean(existingRow) !== shouldBeVisible) {
+        render();
+        return;
+      }
+      updateNav();
+      if (existingRow) updateLessonRow(/** @type {HTMLLIElement} */ (existingRow), lesson, record);
     },
     setCurrentLiveId(liveId) { currentLiveId = liveId || ""; },
     setSwitching(next) { switching = !!next; },

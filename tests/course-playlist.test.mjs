@@ -595,3 +595,54 @@ test("concurrent GET_PLAYLIST does not clobber LOAD_LESSON media and manual refr
   assert.equal(manual.media[0].url, ppt102, "failed manual refresh must not pull a different lesson from source tab");
   assert.match(manual.notice, /网络异常/);
 });
+
+test("R4 backward compatibility preserves legacy watchProgress:v1 and playerPrefs:v1 records without dropping data", async () => {
+  const { api, local } = createApi();
+  // Seed legacy watchProgress:v1 missing manual, ratio, courseKey, updatedAt
+  local["watchProgress:v1"] = {
+    "legacy-watched": { liveId: "legacy-watched", time: 540, duration: 1000, status: "watched" },
+    "legacy-watching": { liveId: "legacy-watching", time: 210, duration: 1000 },
+    "legacy-unwatched": { liveId: "legacy-unwatched", time: 2, duration: 1000 }
+  };
+  // Seed legacy playerPrefs:v1 missing rate, volume, captionsEnabled, audio, and updatedAt inside courses
+  local["playerPrefs:v1"] = {
+    autoPlayNext: false,
+    courses: {
+      "code:OLD101": { offset: -2.5 },
+      "name:数字逻辑": { audio: { mode: "channel", index: 1 } }
+    }
+  };
+
+  const store = createProgressStore(api.storage.local);
+  const progress = await store.getAll();
+  assert.equal(computeWatchStatus(progress["legacy-watched"]), "watched");
+  assert.equal(computeWatchStatus(progress["legacy-watching"]), "watching");
+  assert.equal(resumeTimeFor(progress["legacy-watching"]), 210);
+  assert.equal(computeWatchStatus(progress["legacy-unwatched"]), "unwatched");
+
+  // Rewatching legacy-watched preserves watched status cleanly
+  const updatedWatched = await store.save({ liveId: "legacy-watched", time: 25, duration: 1000 });
+  assert.equal(updatedWatched.status, "watched");
+  assert.equal(updatedWatched.manual, false);
+
+  // Saving progress on legacy-watching keeps legacy-watched intact
+  const updatedWatching = await store.save({ liveId: "legacy-watching", courseKey: "code:OLD101", time: 300, duration: 1000 });
+  assert.equal(updatedWatching.status, "watching");
+  assert.equal((await store.getAll())["legacy-watched"].status, "watched");
+
+  // Reading and updating legacy playerPrefs:v1 fills new defaults and preserves old courses entries
+  const prefs = await store.getPrefs();
+  assert.equal(prefs.autoPlayNext, false);
+  assert.equal(prefs.rate, 1);
+  assert.equal(prefs.volume, 1);
+  assert.equal(prefs.captionsEnabled, true);
+  assert.equal(prefs.audio, null);
+  assert.equal(resolveOffsetPref(prefs, "code:OLD101"), -2.5);
+  assert.equal(resolveAudioPref(prefs, "name:数字逻辑", [{ label: "课件" }, { label: "教室" }]), 1);
+
+  const mergedPrefs = await store.setPrefs({ rate: 1.5 });
+  assert.equal(mergedPrefs.autoPlayNext, false);
+  assert.equal(mergedPrefs.rate, 1.5);
+  assert.equal(resolveOffsetPref(mergedPrefs, "code:OLD101"), -2.5);
+  assert.equal(resolveAudioPref(mergedPrefs, "name:数字逻辑", [{ label: "课件" }, { label: "教室" }]), 1);
+});

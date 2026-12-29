@@ -315,7 +315,10 @@ test("popup respects manual unwatched status via computeWatchStatus and reacts t
 test("popup drains storage.onChanged notifications that arrive while a scan is in flight", async (t) => {
   const listeners = new Set();
   const dom = new JSDOM(html, { url: popupSender.url, runScripts: "outside-only", pretendToBeVisual: true });
-  t.after(() => dom.window.close());
+  t.after(() => {
+    dom.window.dispatchEvent(new dom.window.Event("pagehide"));
+    dom.window.close();
+  });
   const fixture = createApi();
   const controller = createController(fixture.api);
   fixture.api.storage.onChanged = {
@@ -354,4 +357,140 @@ test("popup drains storage.onChanged notifications that arrive while a scan is i
   finishScan();
   await until(() => dom.window.document.querySelectorAll(".media-card").length === 1);
   assert.match(dom.window.document.querySelector(".media-card .file-size").textContent, /8 KB/);
+});
+
+test("popup header-pill displays 非回放页, 等待识别 and 已就绪 deterministically", async (t) => {
+  const closePopup = (dom) => {
+    dom.window.dispatchEvent(new dom.window.Event("pagehide"));
+    dom.window.close();
+  };
+  const unsupported = await mount({ url: "https://example.com/" });
+  t.after(() => closePopup(unsupported.dom));
+  await until(() => !unsupported.document.querySelector("#unsupported").hidden);
+  assert.equal(unsupported.document.querySelector("#header-pill").textContent, "非回放页");
+  assert.equal(unsupported.document.querySelector("#header-pill").dataset.state, "unsupported");
+
+  const waiting = await mount({ snapshot: { ...snapshot, media: [] } });
+  t.after(() => closePopup(waiting.dom));
+  await until(() => !waiting.document.querySelector("#empty").hidden && !waiting.document.querySelector("#scan").disabled);
+  assert.equal(waiting.document.querySelector("#header-pill").textContent, "等待识别");
+  assert.equal(waiting.document.querySelector("#header-pill").dataset.state, "waiting");
+
+  const ready = await mount();
+  t.after(() => closePopup(ready.dom));
+  await until(() => ready.document.querySelectorAll(".media-card").length === 2);
+  assert.equal(ready.document.querySelector("#header-pill").textContent, "已就绪");
+  assert.equal(ready.document.querySelector("#header-pill").dataset.state, "ready");
+});
+
+test("popup retries GET_PLAYLIST on #scan after failure, counts failed lessons in batch %, isolates #copy-merge-cmd, and preserves titleDirty on SET_TITLE failure", async (t) => {
+  const fixture = createApi({ url: "http://newes.chaoxing.com/xidianpj/frontLive/playVideo2Keda?liveId=101" });
+  const controller = createController(fixture.api);
+  const dom = new JSDOM(html, { url: popupSender.url, runScripts: "outside-only", pretendToBeVisual: true });
+  t.after(() => {
+    dom.window.dispatchEvent(new dom.window.Event("pagehide"));
+    dom.window.close();
+  });
+
+  let allowPlaylist = false;
+  let playlistAttempts = 0;
+  let failSetTitle = true;
+  const setTitleCalls = [];
+  let copied = "";
+  const unrelatedBatch = {
+    id: "batch-other",
+    courseKey: "code:MA101",
+    courseTitle: "高等数学",
+    courseDir: "西电智课/高等数学",
+    state: "running",
+    error: "",
+    items: [
+      { liveId: "1", seq: "01", title: "第1讲", status: "complete", downloads: [] },
+      { liveId: "2", seq: "02", title: "第2讲", status: "failed", error: "下载中断", downloads: [] },
+      { liveId: "3", seq: "03", title: "第3讲", status: "skipped", downloads: [] },
+      { liveId: "4", seq: "04", title: "第4讲", status: "downloading", downloads: [] }
+    ],
+    summary: {
+      total: 4,
+      completed: 1,
+      failed: 1,
+      skipped: 1,
+      activeSeq: "04",
+      activeLessonTitle: "第4讲"
+    }
+  };
+
+  fixture.api.runtime.sendMessage = async (message) => {
+    if (message.type === "GET_COURSE_BATCH") return { ok: true, batch: unrelatedBatch };
+    if (message.type === "SET_TITLE") {
+      setTitleCalls.push(message.value);
+      if (failSetTitle) return { ok: false, error: "保存课程名称失败" };
+    }
+    return controller.dispatch(message, popupSender);
+  };
+  fixture.api.scripting.executeScript = async (details) => {
+    if (details.func?.name === "fetchCoursePlaylistInPage") {
+      playlistAttempts += 1;
+      if (!allowPlaylist) return [{ result: { ok: false, reason: "network", error: "临时目录读取失败" } }];
+      return [{
+        result: {
+          ok: true,
+          items: [
+            { id: 101, courseCode: "CS202", courseName: "数据结构", days: 1, jie: "1-2", startTime: 1700000000000, endTime: 1700003600000 },
+            { id: 102, courseCode: "CS202", courseName: "数据结构", days: 1, jie: "3-4", startTime: 1700007200000, endTime: 1700010800000 }
+          ]
+        }
+      }];
+    }
+    await controller.dispatch({
+      type: "PAGE_SNAPSHOT",
+      snapshot: { ...snapshot, pageText: "课程：数据结构", url: "http://newes.chaoxing.com/xidianpj/frontLive/playVideo2Keda?liveId=101" }
+    }, pageSender);
+    return [];
+  };
+
+  Object.assign(dom.window, { chrome: fixture.api, formatBytes, formatDuration, recordingInfo, bindSubtitles, bindPlaybackSpeed, computeWatchStatus, createLecturePlayer: createPlayerStub });
+  dom.window.HTMLMediaElement.prototype.play = () => Promise.resolve();
+  dom.window.HTMLMediaElement.prototype.pause = () => {};
+  dom.window.HTMLMediaElement.prototype.load = () => {};
+  Object.defineProperty(dom.window.navigator, "clipboard", { value: { async writeText(v) { copied = v; } } });
+  dom.window.eval(code);
+
+  const doc = dom.window.document;
+  await until(() => !doc.querySelector("#scan").disabled && playlistAttempts >= 1);
+  assert.equal(doc.querySelector("#playlist-progress").hidden, true);
+
+  // Batch banner counts completed (1) + failed (1) + skipped (1) = 3 / 4 = 75%.
+  doc.querySelector("#tab-course").click();
+  await until(() => !doc.querySelector("#batch-banner").hidden);
+  assert.equal(doc.querySelector("#batch-progress").value, 75);
+  assert.match(doc.querySelector("#batch-metrics").textContent, /75%/);
+
+  // #scan retries GET_PLAYLIST after the initial failure and succeeds.
+  const attemptsBeforeRetry = playlistAttempts;
+  allowPlaylist = true;
+  doc.querySelector("#tab-lesson").click();
+  doc.querySelector("#scan").click();
+  await until(() => !doc.querySelector("#playlist-progress").hidden && !doc.querySelector("#scan").disabled);
+  assert.ok(playlistAttempts > attemptsBeforeRetry);
+  assert.equal(doc.querySelector("#playlist-progress").textContent, "同课程 2 节 · 已看 0 节");
+
+  // #copy-merge-cmd uses the active course ("数据结构") instead of the unrelated courseBatch ("高等数学").
+  doc.querySelector("#tab-course").click();
+  doc.querySelector("#copy-merge-cmd").click();
+  await until(() => copied.includes("npm run merge"));
+  assert.equal(copied, 'npm run merge -- --course "数据结构"');
+
+  // Failing SET_TITLE keeps titleDirty = true so a subsequent change retries saving.
+  const courseInput = doc.querySelector("#course-name");
+  courseInput.value = "数据结构-强化班";
+  courseInput.dispatchEvent(new dom.window.Event("input", { bubbles: true }));
+  courseInput.dispatchEvent(new dom.window.Event("change", { bubbles: true }));
+  await until(() => setTitleCalls.length === 1 && doc.querySelector("#notice").textContent.includes("保存课程名称失败"));
+  assert.match(doc.querySelector("#notice").textContent, /保存课程名称失败/);
+
+  failSetTitle = false;
+  courseInput.dispatchEvent(new dom.window.Event("change", { bubbles: true }));
+  await until(() => setTitleCalls.length === 2 && doc.querySelector("#course-name").title === "数据结构-强化班");
+  assert.deepEqual(setTitleCalls, ["数据结构-强化班", "数据结构-强化班"]);
 });

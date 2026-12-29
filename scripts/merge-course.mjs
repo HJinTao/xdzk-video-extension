@@ -313,9 +313,13 @@ export function cuesToAss(cues, { layout = "side", preset = RESOLUTION_PRESETS["
   return [...header, ...events, ""].join("\n");
 }
 
+function expandHome(pathStr) {
+  return pathStr.startsWith("~/") ? join(homedir(), pathStr.slice(2)) : pathStr;
+}
+
 export async function resolveCourseDirectory({ dir = "", course = "", baseDownloadsDir = join(homedir(), "Downloads", "西电智课") } = {}) {
   if (dir) {
-    const target = resolve(dir.startsWith("~/") ? join(homedir(), dir.slice(2)) : dir);
+    const target = resolve(expandHome(dir));
     if (!existsSync(target)) throw new Error(`找不到指定的课程目录：${target}`);
     return target;
   }
@@ -377,20 +381,26 @@ export async function discoverCourseTasks(courseDir) {
     for (const lesson of raw?.lessons || []) {
       const slideRel = lesson?.files?.slide || "";
       const classroomRel = lesson?.files?.classroom || "";
-      const unknownStreamRel = !slideRel && !classroomRel && Array.isArray(lesson?.streams) ? (lesson.streams[0]?.file || "") : "";
+      const fallbackStreams = !slideRel && !classroomRel && Array.isArray(lesson?.streams) ? lesson.streams : [];
+      const fallbackSlideRel = fallbackStreams[0]?.file || "";
+      const fallbackClassroomRel = fallbackStreams[1]?.file || "";
       const subRel = lesson?.files?.subtitle || "";
 
       const slidePath = slideRel && existsSync(join(resolvedDir, slideRel)) ? join(resolvedDir, slideRel) : "";
       const classroomPath = classroomRel && existsSync(join(resolvedDir, classroomRel)) ? join(resolvedDir, classroomRel) : "";
-      const singleFallback = !slidePath && !classroomPath && unknownStreamRel && existsSync(join(resolvedDir, unknownStreamRel))
-        ? join(resolvedDir, unknownStreamRel)
+      const fallbackSlidePath = !slidePath && fallbackSlideRel && existsSync(join(resolvedDir, fallbackSlideRel))
+        ? join(resolvedDir, fallbackSlideRel)
         : "";
-      const finalSlide = slidePath || singleFallback;
+      const fallbackClassroomPath = !classroomPath && fallbackClassroomRel && existsSync(join(resolvedDir, fallbackClassroomRel))
+        ? join(resolvedDir, fallbackClassroomRel)
+        : "";
+      const finalSlide = slidePath || fallbackSlidePath;
+      const finalClassroom = classroomPath || fallbackClassroomPath;
       const subtitlePath = subRel && existsSync(join(resolvedDir, subRel)) ? join(resolvedDir, subRel) : "";
 
-      if (!finalSlide && !classroomPath) continue;
+      if (!finalSlide && !finalClassroom) continue;
       if (finalSlide) usedFiles.add(basename(finalSlide));
-      if (classroomPath) usedFiles.add(basename(classroomPath));
+      if (finalClassroom) usedFiles.add(basename(finalClassroom));
       if (subtitlePath) usedFiles.add(basename(subtitlePath));
 
       const names = buildLessonFileNames({
@@ -405,7 +415,7 @@ export async function discoverCourseTasks(courseDir) {
         title: lesson.title || names.lessonSlug,
         outputStem: lesson.outputStem || names.outputStem,
         slidePath: finalSlide,
-        classroomPath,
+        classroomPath: finalClassroom,
         subtitlePath
       });
     }
@@ -436,7 +446,8 @@ export async function discoverCourseTasks(courseDir) {
     }
 
     if (ext === ".mp4") {
-      const batchMatch = /^(\d{2,3})_(.+)_([^_]+)\.mp4$/i.exec(entry.name);
+      const batchMatch = /^(\d{2,4})_(.+)_(课件|教室|单画面|画面_?\d+)\.mp4$/i.exec(entry.name)
+        || /^(\d{2,4})_(.+)_([^_]+)\.mp4$/i.exec(entry.name);
       if (batchMatch) {
         const index = Number(batchMatch[1]);
         const slug = batchMatch[2];
@@ -446,7 +457,7 @@ export async function discoverCourseTasks(courseDir) {
         batchGroups.get(key).files.push({ ordinal: batchGroups.get(key).files.length + 1, label, file: join(resolvedDir, entry.name) });
       }
     } else {
-      const subMatch = /^(\d{2,3})_(.+)\.(?:vtt|srt)$/i.exec(entry.name);
+      const subMatch = /^(\d{2,4})_(.+)\.(?:vtt|srt)$/i.exec(entry.name);
       if (subMatch) {
         const key = `${subMatch[1]}_${subMatch[2]}`;
         if (!batchGroups.has(key)) batchGroups.set(key, { index: Number(subMatch[1]), seq: subMatch[1], slug: subMatch[2], files: [], subtitle: "" });
@@ -664,14 +675,6 @@ async function buildMacSubtitleOverlay(cues, { layout = "side", preset = RESOLUT
   if (boxW % 2 !== 0) boxW -= 1;
   if (boxH % 2 !== 0) boxH -= 1;
 
-  let binPath;
-  try {
-    binPath = await ensureMacSubRenderer(workDir);
-  } catch (err) {
-    await rm(workDir, { recursive: true, force: true });
-    throw err;
-  }
-
   const blankFile = join(workDir, "blank.png");
   const renderItems = [];
   const concatLines = ["ffconcat version 1.0"];
@@ -691,6 +694,20 @@ async function buildMacSubtitleOverlay(cues, { layout = "side", preset = RESOLUT
     concatLines.push(`duration ${((endMs - startMs) / 1000).toFixed(3)}`);
     cursorMs = endMs;
   }
+
+  if (!renderItems.length) {
+    await rm(workDir, { recursive: true, force: true });
+    return null;
+  }
+
+  let binPath;
+  try {
+    binPath = await ensureMacSubRenderer(workDir);
+  } catch (err) {
+    await rm(workDir, { recursive: true, force: true });
+    throw err;
+  }
+
   concatLines.push(`file '${blankFile.replace(/'/g, "'\\''")}'`);
   concatLines.push("duration 0.100");
   concatLines.push(`file '${blankFile.replace(/'/g, "'\\''")}'`);
@@ -1063,7 +1080,7 @@ export function buildFfmpegArgs({
     const escapedAss = assSubtitlePath.replace(/\\/g, "/").replace(/:/g, "\\:").replace(/'/g, "'\\\\\\''");
     filterParts.push(`[composed]ass=filename='${escapedAss}'[vout]`);
     finalVideoLabel = "[vout]";
-  } else if (subOverlayInputIndex >= 0 && subtitleOverlay) {
+  } else if (subOverlayInputIndex >= 0 && subtitleOverlay?.concatPath) {
     filterParts.push(`[composed][${subOverlayInputIndex}:v]overlay=${subtitleOverlay.x}:${subtitleOverlay.y}:eof_action=pass:shortest=0[vout]`);
     finalVideoLabel = "[vout]";
   }
@@ -1203,7 +1220,7 @@ export async function runCourseMerge(rawArgs = process.argv.slice(2)) {
     throw new Error("按 --lessons 过滤后没有匹配的课次。");
   }
 
-  const outputDir = options.output ? resolve(options.output) : join(courseDir, "bilibili");
+  const outputDir = options.output ? resolve(expandHome(options.output)) : join(courseDir, "bilibili");
   const capabilities = options.dryRun
     ? { ffmpegBin: "ffmpeg", ffprobeBin: "ffprobe", hasVideotoolbox: platform() === "darwin", hasLibx264: true, hasAssFilter: true, hasMacSubRenderer: false }
     : detectFfmpegCapabilities();
@@ -1390,7 +1407,7 @@ export async function runCourseMerge(rawArgs = process.argv.slice(2)) {
                 preset: RESOLUTION_PRESETS[options.resolution],
                 singleStream: !isDual
               });
-              activeTemps.add(tempOverlay.workDir);
+              if (tempOverlay?.workDir) activeTemps.add(tempOverlay.workDir);
             }
           }
         }
@@ -1519,6 +1536,9 @@ export async function runCourseMerge(rawArgs = process.argv.slice(2)) {
   }
 
   if (workerErrors.length) {
+    if (workerErrors.length > 1) {
+      console.error(`共有 ${workerErrors.length} 节课程合成失败（失败序号：${workerErrors.map((e) => `#${e.seq}`).join(", ")}）。`);
+    }
     throw workerErrors[0].error;
   }
 

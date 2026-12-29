@@ -122,3 +122,23 @@ test("recovers attribute src when currentSrc is blob and extracts playVideo2Keda
   assert.equal(msgs2[0].snapshot.media[1].url, cam);
   dom2.window.close();
 });
+
+test("recovers 2nd stream from performance resources when 1 video has src, ignoring auth_key duplicates and conflicting date folders", async () => {
+  const activeA = mediaUrl("CloudIPC-demo-a", 1700000500);
+  const staleDuplicateA = mediaUrl("CloudIPC-demo-a", 1700000100);
+  const conflictingDateB = mediaUrl("CloudIPC-demo-other", 1700000500).replace("/20260911/", "/20260912/");
+  const matchingB = mediaUrl("CloudIPC-demo-b", 1700000500);
+
+  const { dom, messages } = page(
+    `<body><video src="${activeA}"></video></body>`,
+    [
+      { name: staleDuplicateA, startTime: 10 },
+      { name: conflictingDateB, startTime: 20 },
+      { name: matchingB, startTime: 30 }
+    ]
+  );
+  await dom.window.eval(code);
+  const urls = Array.from(messages[0].snapshot.media, (item) => item.url);
+  assert.deepEqual(urls, [activeA, matchingB]);
+  dom.window.close();
+});

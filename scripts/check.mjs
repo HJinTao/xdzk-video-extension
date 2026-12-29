@@ -22,7 +22,10 @@ async function walk(directory) {
   return files;
 }
 const files = (await walk(extension)).filter((file) => file.endsWith(".js"));
-for (const file of files) {
+const scriptFiles = (await readdir(join(root, "scripts"), { withFileTypes: true }))
+  .filter((entry) => entry.isFile() && entry.name.endsWith(".mjs"))
+  .map((entry) => join(root, "scripts", entry.name));
+for (const file of [...files, ...scriptFiles]) {
   const check = spawnSync(process.execPath, ["--check", file], { encoding: "utf8" });
   if (check.status !== 0) throw new Error(`${relative(root, file)}: ${check.stderr}`);
 }
@@ -36,4 +39,4 @@ const typecheck = spawnSync(process.execPath, [tscBin, "-p", join(root, "tsconfi
 if (typecheck.status !== 0) {
   throw new Error(`TypeScript check failed:\n${typecheck.stdout}${typecheck.stderr}`);
 }
-console.log(`Manifest, permissions, assets, ${files.length} JavaScript files and TypeScript checkJs: OK`);
+console.log(`Manifest, permissions, assets, ${files.length} JavaScript files, ${scriptFiles.length} script files and TypeScript checkJs: OK`);

@@ -58,7 +58,7 @@ export function bindTranscript(panel, seekToCue, { onReleaseFocus = undefined } 
   function setAvailable(cue, button) {
     const outside = start !== undefined && (cue.endTime <= start || cue.startTime >= end);
     button.disabled = start === undefined || outside;
-    button.title = outside ? "超出两路画面的共同播放范围" : "";
+    button.title = outside ? "超出当前有效播放范围" : "";
   }
 
   function setTrack(next, { preserveView = false } = {}) {

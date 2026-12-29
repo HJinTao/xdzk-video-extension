@@ -271,3 +271,58 @@ test("tabUpdated preserves captured media on hash-only URL updates and recordRes
   state = await controller.dispatch({ type: "GET_STATE", tabId: 1 }, popupSender);
   assert.equal(state.media.length, 0);
 });
+
+test("GET_PLAYER refresh ignores a source tab whose URL lacks liveId when currentLiveId is set", async () => {
+  const { api, createdTabs } = createApi({
+    url: "http://newes.chaoxing.com/xidianpj/live/viewNewCourseLive1?isStudent=1&liveId=100"
+  });
+  let lessonHtmlFail = false;
+  const fresh100A = mediaUrl("CloudIPC-100-a", 1700008888);
+  const fresh100B = mediaUrl("CloudIPC-100-b", 1700008888);
+  const encoded100 = encodeURIComponent(JSON.stringify({ videoPath: { pptVideo: fresh100A, teacherTrack: fresh100B } }));
+  api.scripting.executeScript = async ({ func, args }) => {
+    if (func.name === "fetchLessonPageInPage") {
+      assert.equal(args[0], "100");
+      if (lessonHtmlFail) return [{ result: { ok: false, reason: "network", error: "网络异常" } }];
+      return [{ result: { ok: true, html: `<script>var infostr = "${encoded100}";</script>` } }];
+    }
+    return [];
+  };
+
+  const controller = createController(api);
+  const initialUrl = "http://newes.chaoxing.com/xidianpj/live/viewNewCourseLive1?isStudent=1&liveId=100";
+  await controller.dispatch({
+    type: "PAGE_SNAPSHOT",
+    snapshot: { ...snapshot, url: initialUrl }
+  }, { ...pageSender, url: initialUrl });
+  await controller.dispatch({ type: "OPEN_PLAYER", tabId: 1 }, popupSender);
+  const id = new URL(createdTabs[0].url).searchParams.get("id");
+  const playerSender = { id: "test-extension", url: createdTabs[0].url };
+
+  // Source tab navigates to a Chaoxing page without liveId and captures unrelated fresher media.
+  const noLiveIdUrl = "http://newes.chaoxing.com/xidianpj/live/courseList";
+  api.tabs.get = async (tabId) => ({ id: tabId, url: noLiveIdUrl, title: "课程列表" });
+  await controller.tabUpdated(1, { status: "loading", url: noLiveIdUrl });
+  await controller.dispatch({
+    type: "PAGE_SNAPSHOT",
+    snapshot: {
+      ...snapshot,
+      url: noLiveIdUrl,
+      media: [
+        { url: mediaUrl("CloudIPC-other-a", 1700009999), videoIndex: 0 },
+        { url: mediaUrl("CloudIPC-other-b", 1700009999), videoIndex: 1 }
+      ]
+    }
+  }, { ...pageSender, documentId: "doc-no-live-id", url: noLiveIdUrl });
+
+  // Refresh uses lesson 100 directly and ignores the unrelated tab without liveId.
+  const refreshed = await controller.dispatch({ type: "GET_PLAYER", id, refresh: true }, playerSender);
+  assert.equal(refreshed.currentLiveId, "100");
+  assert.equal(refreshed.media[0].url, fresh100A);
+
+  // Even when lesson re-fetch fails on manual refresh, the unrelated tab without liveId is not adopted.
+  lessonHtmlFail = true;
+  const fallback = await controller.dispatch({ type: "GET_PLAYER", id, refresh: true, auto: false }, playerSender);
+  assert.equal(fallback.media[0].url, fresh100A);
+  assert.match(fallback.notice, /网络异常/);
+});

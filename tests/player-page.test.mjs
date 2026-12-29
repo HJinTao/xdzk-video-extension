@@ -1657,3 +1657,199 @@ test("reusing Artplayer-style url setter forces synchronous load reset, NotSuppo
   await flush();
   assert.match(videos[0].src, /CloudIPC-102-a/, "late manual refresh must not overwrite newer lesson switch");
 });
+
+test("Fix #3: #refresh during in-flight persistProgress/LOAD_LESSON stays disabled, does not clobber switch, and resets lastProgressSavedAt", async (t) => {
+  const lessons = [
+    { liveId: "101", index: 1, title: "第 1 讲", shortDate: "09-07", timeRange: "08:30–10:05", available: true },
+    { liveId: "102", index: 2, title: "第 2 讲", shortDate: "09-09", timeRange: "08:30–10:05", available: true }
+  ];
+  let resolveSlowSave;
+  let resolveLoadLesson;
+  let refreshGetPlayerCalls = 0;
+  const savedMessages = [];
+  const { dom, document, videos } = await page({
+    playlistResult: { ok: true, supported: true, courseKey: "code:CS101", courseTitle: "数据库系统", currentLiveId: "101", lessons, progress: {}, prefs: { autoPlayNext: true } },
+    onMessage(message) {
+      if (message.type === "GET_PLAYER") {
+        if (message.refresh) refreshGetPlayerCalls += 1;
+        return {
+          ok: true, courseTitle: "数据库系统", currentLiveId: "101",
+          media: [
+            { key: mediaKey(mediaUrl("CloudIPC-101-a", 1700000100)), label: "课件", url: mediaUrl("CloudIPC-101-a", 1700000100) },
+            { key: mediaKey(mediaUrl("CloudIPC-101-b", 1700000100)), label: "教室", url: mediaUrl("CloudIPC-101-b", 1700000100) }
+          ]
+        };
+      }
+      if (message.type === "SAVE_PROGRESS") {
+        savedMessages.push(message);
+        if (message.liveId === "101" && !resolveSlowSave) {
+          return new Promise((resolve) => {
+            resolveSlowSave = () => resolve({ ok: true, record: { liveId: "101", time: message.time, duration: 120, ratio: message.time / 120, status: "watching" } });
+          });
+        }
+        return { ok: true, record: { liveId: message.liveId, time: message.time, duration: 120, ratio: message.time / 120, status: "watching" } };
+      }
+      if (message.type === "LOAD_LESSON") {
+        return new Promise((resolve) => {
+          resolveLoadLesson = () => resolve({
+            ok: true, courseTitle: "数据库系统", lessonTitle: "第 2 讲", currentLiveId: "102",
+            media: [
+              { key: mediaKey(mediaUrl("CloudIPC-102-a", 1700000200)), label: "课件", url: mediaUrl("CloudIPC-102-a", 1700000200) },
+              { key: mediaKey(mediaUrl("CloudIPC-102-b", 1700000200)), label: "教室", url: mediaUrl("CloudIPC-102-b", 1700000200) }
+            ]
+          });
+        });
+      }
+    },
+    prepareMedia(win) {
+      const states = new WeakMap();
+      Object.defineProperty(win.HTMLMediaElement.prototype, "paused", { configurable: true, get() { return states.get(this) ?? true; } });
+      win.HTMLMediaElement.prototype.play = function() { states.set(this, false); return Promise.resolve(); };
+      win.HTMLMediaElement.prototype.pause = function() { states.set(this, true); };
+    }
+  });
+  t.after(() => close(dom));
+
+  const refreshBtn = document.querySelector("#refresh");
+  // Save progress on lesson 101 first so lastProgressSavedAt is populated right before switching.
+  document.querySelector("#play").click();
+  await flush();
+  document.querySelector("#timeline").value = "15";
+  document.querySelector("#timeline").dispatchEvent(new dom.window.Event("change"));
+  document.querySelector("#play").click();
+  await flush();
+  assert.ok(savedMessages.some((m) => m.liveId === "101" && m.time >= 15));
+  savedMessages.length = 0;
+
+  document.querySelector("#next-lesson").click();
+  // During in-flight persistProgress, #refresh is disabled and clicking it is ignored.
+  assert.equal(refreshBtn.disabled, true);
+  refreshBtn.click();
+  assert.equal(refreshGetPlayerCalls, 0);
+
+  resolveSlowSave?.();
+  await flush();
+  // Still waiting for LOAD_LESSON -> #refresh remains disabled.
+  assert.equal(refreshBtn.disabled, true);
+  refreshBtn.click();
+  assert.equal(refreshGetPlayerCalls, 0);
+
+  resolveLoadLesson?.();
+  await flush();
+  assert.equal(refreshBtn.disabled, false);
+  assert.match(videos[0].src, /CloudIPC-102-a/);
+
+  // Because lastProgressSavedAt reset on lesson switch, lesson 102 saves immediately (<5s after lesson 101) when autoplay starts.
+  assert.ok(savedMessages.some((m) => m.liveId === "102"));
+});
+
+test("Fix #4: SAVE_PROGRESS updates playlist row in place and preserves focused .lesson-select / .lesson-mark DOM nodes", async (t) => {
+  const lessons = [
+    { liveId: "101", index: 1, title: "第 1 讲", shortDate: "09-07", timeRange: "08:30–10:05", available: true },
+    { liveId: "102", index: 2, title: "第 2 讲", shortDate: "09-09", timeRange: "08:30–10:05", available: true }
+  ];
+  const { dom, document } = await page({
+    playlistResult: { ok: true, supported: true, courseKey: "code:CS101", courseTitle: "数据库系统", currentLiveId: "101", lessons, progress: {}, prefs: { autoPlayNext: true } },
+    prepareMedia(win) {
+      const states = new WeakMap();
+      Object.defineProperty(win.HTMLMediaElement.prototype, "paused", { configurable: true, get() { return states.get(this) ?? true; } });
+      win.HTMLMediaElement.prototype.play = function() { states.set(this, false); return Promise.resolve(); };
+      win.HTMLMediaElement.prototype.pause = function() { states.set(this, true); };
+    }
+  });
+  t.after(() => close(dom));
+
+  document.querySelector("#toggle-playlist").click();
+  const rowBefore = document.querySelector('#playlist-list .playlist-item[data-live-id="101"]');
+  const markBtnBefore = rowBefore.querySelector(".lesson-mark");
+  const selectBtnBefore = rowBefore.querySelector(".lesson-select");
+
+  // Focus .lesson-mark, then play -> seek -> pause to trigger SAVE_PROGRESS.
+  markBtnBefore.focus();
+  assert.equal(document.activeElement, markBtnBefore);
+  document.querySelector("#play").click();
+  await flush();
+  document.querySelector("#timeline").value = "30";
+  document.querySelector("#timeline").dispatchEvent(new dom.window.Event("change"));
+  document.querySelector("#play").click();
+  await flush();
+
+  assert.equal(document.querySelector('#playlist-list .playlist-item[data-live-id="101"]'), rowBefore);
+  assert.equal(rowBefore.querySelector(".lesson-mark"), markBtnBefore);
+  assert.equal(document.activeElement, markBtnBefore);
+  assert.equal(rowBefore.dataset.status, "watching");
+
+  // Focus .lesson-select, then play -> seek -> pause again to trigger SAVE_PROGRESS.
+  selectBtnBefore.focus();
+  assert.equal(document.activeElement, selectBtnBefore);
+  document.querySelector("#play").click();
+  await flush();
+  document.querySelector("#timeline").value = "60";
+  document.querySelector("#timeline").dispatchEvent(new dom.window.Event("change"));
+  document.querySelector("#play").click();
+  await flush();
+
+  assert.equal(rowBefore.querySelector(".lesson-select"), selectBtnBefore);
+  assert.equal(document.activeElement, selectBtnBefore);
+  assert.match(rowBefore.querySelector(".lesson-state").textContent, /50%/);
+});
+
+test("Dark theater theme toggle persists xdzk:player-theme and single-stream transcript uses updated out-of-range tooltip", async (t) => {
+  const cues = [
+    { startTime: 10, endTime: 15, text: "有效范围字幕" },
+    { startTime: 150, endTime: 160, text: "超出范围字幕" }
+  ];
+  const singleFixture = await page({
+    labels: ["课件"],
+    captionResult: () => ({ ok: true, cues }),
+    onMessage(message) {
+      if (message.type === "GET_PLAYER") {
+        return {
+          ok: true,
+          courseTitle: "数据库系统",
+          currentLiveId: "101",
+          media: [{ key: mediaKey(mediaUrl("CloudIPC-single-a")), label: "课件", url: mediaUrl("CloudIPC-single-a") }]
+        };
+      }
+    },
+    prepareMedia(win) {
+      const track = Object.assign(new win.EventTarget(), { cues, activeCues: [], mode: "disabled" });
+      Object.defineProperty(win.HTMLTrackElement.prototype, "track", { get: () => track });
+      win.URL.createObjectURL = () => "blob:single-captions";
+      win.URL.revokeObjectURL = () => {};
+      win.VTTCue = class { constructor(startTime, endTime, text) { Object.assign(this, { startTime, endTime, text }); } };
+      win.HTMLMediaElement.prototype.addTextTrack = () => ({ cues: [], addCue(c) { this.cues.push(c); }, removeCue(c) { this.cues.splice(this.cues.indexOf(c), 1); } });
+    }
+  });
+  t.after(() => close(singleFixture.dom));
+
+  const doc = singleFixture.document;
+  assert.equal(doc.documentElement.dataset.theme, "light");
+  doc.querySelector("#toggle-theme").click();
+  assert.equal(doc.documentElement.dataset.theme, "dark");
+  assert.equal(singleFixture.dom.window.localStorage.getItem("xdzk:player-theme"), "dark");
+  assert.equal(doc.querySelector("#toggle-theme").getAttribute("aria-pressed"), "true");
+
+  // Single-stream out-of-range cue tooltip uses "超出当前有效播放范围"
+  doc.querySelector("#toggle-review").click();
+  await flush();
+  singleFixture.videos[0].querySelector("track").dispatchEvent(new singleFixture.dom.window.Event("load"));
+  const cueButtons = [...doc.querySelectorAll("#cue-list button")];
+  assert.equal(cueButtons.length, 2);
+  assert.equal(cueButtons[0].disabled, false);
+  assert.equal(cueButtons[0].title, "");
+  assert.equal(cueButtons[1].disabled, true);
+  assert.equal(cueButtons[1].title, "超出当前有效播放范围");
+
+  // Fresh boot reads persisted "dark" theme from localStorage on load
+  const darkBoot = await page({
+    prepareMedia(win) {
+      win.localStorage.setItem("xdzk:player-theme", "dark");
+    }
+  });
+  t.after(() => close(darkBoot.dom));
+  assert.equal(darkBoot.document.documentElement.dataset.theme, "dark");
+  darkBoot.document.querySelector("#toggle-theme").click();
+  assert.equal(darkBoot.document.documentElement.dataset.theme, "light");
+  assert.equal(darkBoot.dom.window.localStorage.getItem("xdzk:player-theme"), "light");
+});

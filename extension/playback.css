@@ -14,14 +14,14 @@
   color: var(--ink);
   font-size: 13px;
 }
-.speed-label { color: var(--muted); font-size: 13px; white-space: nowrap; }
+.speed-label { color: var(--muted); font-size: 12.5px; font-weight: 540; white-space: nowrap; }
 .speed-stepper {
   position: relative;
   display: inline-flex;
   align-items: center;
   padding: 2px;
   gap: 2px;
-  border-radius: 8px;
+  border-radius: var(--radius-sm);
   background: var(--wash);
   border: 1px solid var(--line);
 }
@@ -37,7 +37,7 @@
   font-size: 14px;
   font-weight: 600;
   line-height: 1;
-  transition: background-color 140ms var(--ease-out), color 140ms var(--ease-out);
+  transition: background-color 150ms var(--ease-out), color 150ms var(--ease-out);
 }
 .speed-stepper .speed-step:hover:enabled { background: var(--paper); color: var(--accent); border-color: transparent; }
 .speed-stepper .speed-slower { order: 1; }
@@ -59,12 +59,12 @@
   font: inherit;
   font-weight: 640;
   font-variant-numeric: tabular-nums;
-  box-shadow: 0 1px 2px rgba(20, 36, 62, 0.08), 0 0 0 1px var(--line);
-  transition: background-color 140ms var(--ease-out), box-shadow 140ms var(--ease-out);
+  box-shadow: var(--shadow-sm), 0 0 0 1px var(--line);
+  transition: background-color 150ms var(--ease-out), box-shadow 150ms var(--ease-out);
 }
 .speed-stepper .speed-trigger:hover:enabled { background: var(--tint); border-color: transparent; }
 .speed-stepper[data-open="true"] .speed-trigger {
-  box-shadow: 0 0 0 1px var(--accent), 0 0 0 3px color-mix(in srgb, var(--action) 14%, transparent);
+  box-shadow: 0 0 0 1px var(--accent), 0 0 0 3px color-mix(in srgb, var(--action) 16%, transparent);
 }
 .speed-stepper[data-open="true"] .ui-select-chevron { transform: rotate(180deg); color: var(--accent); }
 
@@ -79,7 +79,7 @@
   border: 1px solid var(--line);
   border-radius: var(--radius-md);
   background: var(--paper);
-  box-shadow: 0 12px 30px -8px rgba(20, 36, 62, 0.22), 0 2px 6px rgba(20, 36, 62, 0.06);
+  box-shadow: var(--shadow-md);
   display: flex;
   flex-direction: column;
   gap: 8px;
@@ -104,13 +104,13 @@
   font-size: 12.5px;
   font-weight: 540;
   font-variant-numeric: tabular-nums;
-  transition: background-color 120ms var(--ease-out), border-color 120ms var(--ease-out), color 120ms var(--ease-out);
+  transition: background-color 150ms var(--ease-out), border-color 150ms var(--ease-out), color 150ms var(--ease-out);
 }
 .speed-presets .speed-preset:hover:enabled { background: var(--tint); border-color: var(--line); color: var(--accent); }
 .speed-presets .speed-preset[aria-selected="true"] {
   background: var(--action);
   border-color: var(--action);
-  color: white;
+  color: #ffffff;
   font-weight: 650;
 }
 
@@ -135,11 +135,11 @@
   border: 1px solid var(--line);
   border-radius: var(--radius-sm);
   background: var(--paper);
-  transition: border-color 140ms var(--ease-out), box-shadow 140ms var(--ease-out);
+  transition: border-color 150ms var(--ease-out), box-shadow 150ms var(--ease-out);
 }
 .number-field:focus-within {
   border-color: var(--accent);
-  box-shadow: 0 0 0 3px color-mix(in srgb, var(--action) 14%, transparent);
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--action) 16%, transparent);
 }
 .number-field input {
   width: 4.5em;
