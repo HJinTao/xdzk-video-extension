@@ -1521,3 +1521,139 @@ test("LOAD_LESSON failure offers retry for the failed lesson and skips past it o
   assert.equal(item101.dataset.status, "watching");
   assert.equal(item103.dataset.status, "unwatched");
 });
+
+test("reusing Artplayer-style url setter forces synchronous load reset, NotSupportedError auto-recovers, negative-offset resume works, and duplicate/stale refresh races are prevented", async (t) => {
+  const lessons = [
+    { liveId: "101", index: 1, title: "第 1 讲", shortDate: "09-07", timeRange: "08:30–10:05", available: true },
+    { liveId: "102", index: 2, title: "第 2 讲", shortDate: "09-09", timeRange: "08:30–10:05", available: true }
+  ];
+  const progress = {
+    "101": { liveId: "101", courseKey: "code:CS101", time: 40, duration: 120, ratio: 40 / 120, status: "watching", manual: false }
+  };
+  const url101A = mediaUrl("CloudIPC-101-a", 1700000100);
+  const url101B = mediaUrl("CloudIPC-101-b", 1700000100).replace("1789109401000", "1789109411000"); // offset = -10
+  let refreshCalls = 0;
+  let loadCalls = 0;
+  let resolveSlowManualRefresh = null;
+  let failPlayOnce = true;
+
+  const { dom, document, videos } = await page({
+    playlistResult: { ok: true, supported: true, courseKey: "code:CS101", courseTitle: "数据库系统", currentLiveId: "101", lessons, progress, prefs: { autoPlayNext: true } },
+    onMessage(message) {
+      if (message.type === "GET_PLAYER" && !message.refresh) {
+        return {
+          ok: true, courseTitle: "数据库系统", currentLiveId: "101",
+          media: [
+            { key: mediaKey(url101A), label: "课件", url: url101A },
+            { key: mediaKey(url101B), label: "教室", url: url101B }
+          ]
+        };
+      }
+      if (message.type === "GET_PLAYER" && message.refresh && message.auto) {
+        refreshCalls += 1;
+        // Shift camera order and replace key A with C while B moves to index 0 to test duplicate-selection guard!
+        const urlB = mediaUrl("CloudIPC-101-b", 1700009999).replace("1789109401000", "1789109411000");
+        const urlC = mediaUrl("CloudIPC-101-c", 1700009999);
+        return {
+          ok: true, courseTitle: "数据库系统", currentLiveId: "101",
+          media: [
+            { key: mediaKey(urlB), label: "教室", url: urlB },
+            { key: mediaKey(urlC), label: "课件", url: urlC }
+          ]
+        };
+      }
+      if (message.type === "GET_PLAYER" && message.refresh && !message.auto) {
+        return new Promise((resolve) => {
+          resolveSlowManualRefresh = () => resolve({
+            ok: true, courseTitle: "数据库系统", currentLiveId: "101",
+            media: [
+              { key: mediaKey(url101A), label: "课件", url: url101A },
+              { key: mediaKey(url101B), label: "教室", url: url101B }
+            ]
+          });
+        });
+      }
+      if (message.type === "LOAD_LESSON") {
+        return {
+          ok: true, courseTitle: "数据库系统", lessonTitle: "第 2 讲", currentLiveId: message.liveId,
+          media: [
+            { key: mediaKey(mediaUrl("CloudIPC-102-a", 1700008000)), label: "课件", url: mediaUrl("CloudIPC-102-a", 1700008000) },
+            { key: mediaKey(mediaUrl("CloudIPC-102-b", 1700008000)), label: "教室", url: mediaUrl("CloudIPC-102-b", 1700008000) }
+          ]
+        };
+      }
+    },
+    prepareMedia(win) {
+      const states = new WeakMap();
+      const stateOf = (el) => {
+        if (!states.has(el)) states.set(el, { duration: 120, readyState: 4, paused: true });
+        return states.get(el);
+      };
+      // Emulate real Artplayer: setting player.url ONLY sets video.src WITHOUT calling video.load().
+      win.createLecturePlayer = (video, url) => {
+        video.src = url;
+        return {
+          fullscreen: false,
+          set url(value) { video.src = value; },
+          reset() { video.removeAttribute("src"); video.load(); },
+          destroy() { this.reset(); }
+        };
+      };
+      win.HTMLMediaElement.prototype.load = function() {
+        loadCalls += 1;
+        const st = stateOf(this);
+        st.duration = NaN;
+        st.readyState = 0;
+        st.paused = true;
+        this.currentTime = 0;
+        queueMicrotask(() => {
+          st.duration = 120;
+          st.readyState = 4;
+          this.dispatchEvent(new win.Event("loadedmetadata"));
+        });
+      };
+      win.HTMLMediaElement.prototype.play = function() {
+        if (failPlayOnce) {
+          failPlayOnce = false;
+          return Promise.reject(Object.assign(new Error("no supported source"), { name: "NotSupportedError" }));
+        }
+        stateOf(this).paused = false;
+        return Promise.resolve();
+      };
+      win.HTMLMediaElement.prototype.pause = function() { stateOf(this).paused = true; };
+      for (const video of win.document.querySelectorAll("video")) {
+        Object.defineProperty(video, "duration", { configurable: true, get() { return stateOf(video).duration; } });
+        Object.defineProperty(video, "readyState", { configurable: true, get() { return stateOf(video).readyState; } });
+        Object.defineProperty(video, "paused", { configurable: true, get() { return stateOf(video).paused; } });
+      }
+    }
+  });
+  t.after(() => close(dom));
+
+  // Initial resume works even when offset = -10 (range.start = 10 >= 2): seeks to 10 + 40 = 50 (video0=50, video1=40).
+  assert.equal(document.querySelector("#offset").value, "-10");
+  assert.deepEqual(videos.map((v) => v.currentTime), [50, 40]);
+
+  // Clicking Play hits NotSupportedError -> triggers auto-refresh, forces video.load(), avoids duplicate dropdown selection, and resumes!
+  const loadsBefore = loadCalls;
+  document.querySelector("#play").click();
+  await flush();
+  assert.equal(refreshCalls, 1, "NotSupportedError from play() must trigger auto-refresh");
+  assert.ok(loadCalls >= loadsBefore + 2, "setVideoSource must synchronously call video.load() when reusing Artplayer");
+  assert.notEqual(document.querySelector("#source-0").value, document.querySelector("#source-1").value, "shifted camera keys must never duplicate selection");
+  assert.ok(videos.every((v) => !v.paused));
+
+  // Empty offset input reverts to current offset instead of applying 0.
+  const offsetInput = document.querySelector("#offset");
+  offsetInput.value = "";
+  offsetInput.dispatchEvent(new dom.window.Event("change"));
+  assert.equal(offsetInput.value, "-10");
+
+  // Slow manual refresh superseded by switching to lesson 102 must NOT clobber lesson 102.
+  document.querySelector("#refresh").click();
+  document.querySelector("#next-lesson").click();
+  await flush();
+  resolveSlowManualRefresh?.();
+  await flush();
+  assert.match(videos[0].src, /CloudIPC-102-a/, "late manual refresh must not overwrite newer lesson switch");
+});

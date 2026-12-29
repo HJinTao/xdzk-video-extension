@@ -3,7 +3,7 @@ import { enhanceSelect } from "./custom-select.js";
 const timingLine = /^((?:\d+:)?\d{2}:\d{2})[.,](\d{3})[ \t]+-->[ \t]+((?:\d+:)?\d{2}:\d{2})[.,](\d{3})(?=[ \t]|$)/gm;
 
 function timestamp(seconds) {
-  const ms = Math.round(seconds * 1000);
+  const ms = Math.max(0, Math.round(seconds * 1000));
   const pad = (value) => String(value).padStart(2, "0");
   return `${pad(Math.floor(ms / 3600000))}:${pad(Math.floor(ms / 60000) % 60)}:${pad(Math.floor(ms / 1000) % 60)}.${String(ms % 1000).padStart(3, "0")}`;
 }
@@ -156,7 +156,7 @@ export function bindSubtitles(container, video, readCourse, onTrackChange = () =
       if (revision === version) attach("file", { label: file.name, vtt: toWebVtt({ text }) }, version);
     } catch (error) { if (revision === version) fail(error.message, "file"); }
   });
-  video.textTracks?.addEventListener?.("change", () => {
+  const onTextTracksChange = () => {
     if (active && !pending && status.hidden) {
       const currentMode = active.element.track?.mode || "";
       if (currentMode === lastTrackMode) return;
@@ -166,7 +166,8 @@ export function bindSubtitles(container, video, readCourse, onTrackChange = () =
       selectUi.sync();
       onTrackChange(track);
     }
-  });
+  };
+  video.textTracks?.addEventListener?.("change", onTextTracksChange);
   return {
     get track() { return selectedTrack(); },
     get source() {
@@ -218,6 +219,14 @@ export function bindSubtitles(container, video, readCourse, onTrackChange = () =
       select.value = "off";
       selectUi.sync();
       onTrackChange(null);
+    },
+    destroy() {
+      start();
+      key = "";
+      remove(active);
+      active = course = local = null;
+      video.textTracks?.removeEventListener?.("change", onTextTracksChange);
+      selectUi.destroy();
     }
   };
 }

@@ -125,6 +125,7 @@ export function bindPlaybackSpeed(panel, changeRate, { onReleaseFocus = undefine
   }
 
   function set(rate) {
+    if (!Number.isFinite(rate)) return;
     if (rate === current && triggerValue.textContent === `${rate}×`) return;
     current = rate;
     custom?.remove();

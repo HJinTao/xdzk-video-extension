@@ -241,4 +241,17 @@ test("subtitle resync rebuilds active tracks from memory, ignores unrelated text
   select.dispatchEvent(new Event("change"));
   assert.equal(controls.resync({ retryCourse: true }), false);
   assert.equal(fetches, 2);
+
+  // destroy() revokes active blob URLs and detaches listeners cleanly.
+  select.value = "course";
+  select.dispatchEvent(new Event("change"));
+  await new Promise((done) => setTimeout(done, 10));
+  video.querySelector("track").dispatchEvent(new Event("load"));
+  const revokedBeforeDestroy = revoked.length;
+  controls.destroy();
+  assert.equal(video.querySelector("track"), null);
+  assert.equal(revoked.length, revokedBeforeDestroy + 1);
+
+  // toWebVtt clamps negative start times without producing malformed timestamps.
+  assert.match(toWebVtt({ cues: [{ startTime: -1.5, endTime: 2, text: "开场" }] }), /^WEBVTT\n\n00:00:00\.000 --> 00:00:02\.000/);
 });

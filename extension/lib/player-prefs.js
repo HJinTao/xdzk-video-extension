@@ -150,7 +150,7 @@ export function resolveAudioPref(prefs, courseKey = "", pair = []) {
     const matched = pair.findIndex((item) => mediaRole(item) === candidate.role);
     if (matched >= 0) return matched;
   }
-  if (candidate.index === 0 || candidate.index === 1) return candidate.index;
+  if (candidate.index === 0 || (candidate.index === 1 && pair.length !== 1)) return candidate.index;
   return 0;
 }
 

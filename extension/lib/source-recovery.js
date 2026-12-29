@@ -48,7 +48,8 @@ export function decideMediaRecovery({
   maxAttempts = AUTO_RECOVERY_MAX_ATTEMPTS,
   retryDelayMs = AUTO_RECOVERY_RETRY_DELAY_MS
 }) {
-  if (detail?.kind !== "media" || !currentLiveId) return { action: "fail" };
+  const isRecoverable = detail?.kind === "media" || (detail?.kind === "play" && detail?.recoverable);
+  if (!isRecoverable || !currentLiveId) return { action: "fail" };
   if (autoRefreshing || retryScheduled || fetchingLesson || switchingLesson) return { action: "ignore" };
   if (autoRefreshFailedFor === currentLiveId) return { action: "fail" };
   const cooldownElapsed = lastAutoRefreshSuccessAt > 0

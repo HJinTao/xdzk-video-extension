@@ -18,6 +18,7 @@ let poll;
 let busy = false;
 let batchBusy = false;
 let pollInFlight = false;
+let pendingRefresh = false;
 let titleDirty = false;
 let savingTitle;
 let savingOptions;
@@ -408,6 +409,10 @@ async function act(operation) {
       updateSelection();
       $button("open-player").disabled = (state?.media?.length || 0) < 1;
       renderCoursePanel();
+      if (pendingRefresh) {
+        pendingRefresh = false;
+        void refreshState();
+      }
     }
   }
 }
@@ -503,11 +508,15 @@ function makeCard(key) {
     card.querySelector(".preview-button").textContent = panel.hidden ? "预览画面" : "收起预览";
     if (panel.hidden) {
       video.pause();
-      card.player.reset();
+      card.player?.reset();
     } else {
       card.querySelector(".preview-error").hidden = true;
-      if (card.player) card.player.url = card.media.url;
-      else card.player = createLecturePlayer(video, card.media.url);
+      if (card.player) {
+        card.player.url = card.media.url;
+        if (video.readyState > 0) video.load();
+      } else {
+        card.player = createLecturePlayer(video, card.media.url);
+      }
       card.subtitles.ensureCourse();
       video.play().catch(() => {});
     }
@@ -552,7 +561,7 @@ function render(next) {
   if (openLabel) openLabel.textContent = next.media.length === 1 ? "单画面看课" : "同步看课";
   void loadCoursePlaylist(next.liveId || "");
   const keys = new Set(next.media.map((media) => media.key));
-  for (const [key, card] of cards) if (!keys.has(key)) { card.subtitles.setSource(""); card.speed?.destroy(); card.player?.destroy(); card.remove(); cards.delete(key); }
+  for (const [key, card] of cards) if (!keys.has(key)) { card.subtitles?.destroy(); card.speed?.destroy(); card.player?.destroy(); card.remove(); cards.delete(key); }
   if (!cards.size) includeNewFiles = true;
   next.media.forEach((media, index) => {
     let card = cards.get(media.key);
@@ -720,7 +729,11 @@ async function refreshBatchOnly() {
 }
 
 async function refreshState() {
-  if (!isAlive() || busy || pollInFlight || !state?.supported) return;
+  if (!isAlive() || !state?.supported) return;
+  if (busy || pollInFlight) {
+    pendingRefresh = true;
+    return;
+  }
   pollInFlight = true;
   try {
     const [nextState, batchRes] = await Promise.all([
@@ -733,7 +746,13 @@ async function refreshState() {
     render(nextState);
     if (activeMode === "course" || courseBatch) renderCoursePanel();
   } catch { /* Keep the last useful state during navigation. */ }
-  finally { pollInFlight = false; }
+  finally {
+    pollInFlight = false;
+    if (pendingRefresh && !busy && isAlive()) {
+      pendingRefresh = false;
+      void refreshState();
+    }
+  }
 }
 
 const hasStorageEvents = typeof chrome.storage?.onChanged?.addListener === "function";
@@ -778,6 +797,6 @@ window.addEventListener("pagehide", () => {
   pageClosed = true;
   if (poll) { clearInterval(poll); poll = null; }
   if (hasStorageEvents) chrome.storage.onChanged.removeListener(handleStorageChange);
-  for (const card of cards.values()) { card.speed?.destroy(); card.player?.destroy(); }
+  for (const card of cards.values()) { card.subtitles?.destroy(); card.speed?.destroy(); card.player?.destroy(); }
 });
 init().catch((error) => { if (isAlive()) notice(error.message, true); });

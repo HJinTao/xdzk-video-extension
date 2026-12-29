@@ -48,6 +48,7 @@ let lastAutoRefreshSuccessAt = 0;
 let recoveryAttempts = 0;
 let recoveryTimer = null;
 let recoveryGeneration = 0;
+let loadGeneration = 0;
 /** @type {{ liveId: string, autoplay: boolean, resumeAt: number, relativeToRange: boolean } | null} */
 let loadIntent = null;
 let wasPlaying = false;
@@ -377,7 +378,7 @@ function applyPendingStart(start) {
   const range = engine.range();
   if (!range) return;
   if (start.fromResume) {
-    if (!initialResumeApplied && !engine.wantPlaying && engine.time() < 2) {
+    if (!initialResumeApplied && !engine.wantPlaying && (engine.time() - range.start) < 2) {
       const resumeAt = resumeTimeFor(start.record, range.end - range.start);
       if (resumeAt > 0) {
         initialResumeApplied = true;
@@ -498,7 +499,7 @@ async function autoRefreshSources({
     const reason = error?.reason || "";
     const actions = buildFailureActions({
       reason,
-      onRetry: () => { void load({ refresh: true, autoplay: shouldPlay }); },
+      onRetry: () => { void load({ refresh: true, autoplay: shouldPlay, resumeAt: resumeTime, relativeToRange }); },
       onNext: nextLessonAction(currentLiveId)
     });
     message(error?.message || fallbackMessage || "自动续签视频源失败，请刷新原回放页面后重试。", { actions });
@@ -565,10 +566,10 @@ function handleEngineError(errorText, detail) {
   }
 
   clearLoadIntent();
-  const actions = detail?.kind === "media"
+  const actions = detail?.kind === "media" || detail?.kind === "play"
     ? buildFailureActions({
       reason: "media",
-      onRetry: () => { void load({ refresh: true, autoplay: shouldPlay }); },
+      onRetry: () => { void load({ refresh: true, autoplay: shouldPlay, resumeAt: resumeTime, relativeToRange }); },
       onNext: nextLessonAction(currentLiveId)
     })
     : [];
@@ -593,9 +594,13 @@ function setScreenMode(single) {
 function setVideoSource(index, url) {
   const video = videos[index];
   const previousSrc = video.getAttribute("src") || video.src || "";
-  if (players[index]) players[index].url = url;
+  const hadPlayer = !!players[index];
+  if (hadPlayer) players[index].url = url;
   else players[index] = createLecturePlayer(video, url, { hotkey: false, volume: savedVolume });
-  if (previousSrc === url) video.load();
+  // Artplayer's url setter only assigns video.src without calling load(); force a
+  // synchronous load reset when reusing an active video element so SyncPlayer never
+  // sees stale duration/readyState from the previous source.
+  if (previousSrc === url || (hadPlayer && video.readyState > 0)) video.load();
 }
 
 function loadPair({ preserve = false, resumeAt = 0, relativeToRange = false, autoplay = false, keepRecovery = false } = {}) {
@@ -674,7 +679,7 @@ function loadPair({ preserve = false, resumeAt = 0, relativeToRange = false, aut
   if (!valid) {
     refreshCaptions();
     if (!$("review").hidden) showReview(false, { focus: false });
-    players.forEach((player) => player.reset());
+    players.forEach((player) => player?.reset());
     stateChanged({ time: 0, range: null, playing: false, rate: savedRate });
     message("请选择两路不同的画面。");
     return;
@@ -728,6 +733,17 @@ function populateSources(nextMedia, { keepSelection = false } = {}) {
     select.value = keepSelection && media.some((item) => item.key === previous[index]) ? previous[index] : fallback;
     sourceSelectUis[index].sync();
   }
+  if (!isSingle && media.length >= 2) {
+    const select0 = /** @type {HTMLSelectElement} */ ($("source-0"));
+    const select1 = /** @type {HTMLSelectElement} */ ($("source-1"));
+    if (select0.value && select0.value === select1.value) {
+      const alternate = media.find((item) => item.key !== select0.value);
+      if (alternate) {
+        select1.value = alternate.key;
+        sourceSelectUis[1].sync();
+      }
+    }
+  }
   if (isSingle) sourceSelectUis[1].sync();
   if (wasSingle !== isSingle) return false;
   return isSingle ? previous[0] === /** @type {HTMLSelectElement} */ ($("source-0")).value : previous.every((key, index) => key === /** @type {HTMLSelectElement} */ ($("source-" + index)).value);
@@ -735,6 +751,7 @@ function populateSources(nextMedia, { keepSelection = false } = {}) {
 
 async function switchLesson(targetLiveId, { autoplay = true } = {}) {
   if (switchingLesson || !targetLiveId) return;
+  loadGeneration += 1;
   playlist.cancelCountdown();
   cancelScheduledRecovery({ resetAttempts: true });
   clearLoadIntent();
@@ -836,13 +853,16 @@ async function loadPlaylist({ showErrors = false } = {}) {
       document.title = `${result.courseTitle} · 专注看课`;
     }
     playlist.render();
-    if (!initialResumeApplied && currentLiveId && engine && !engine.wantPlaying && engine.time() < 2) {
-      const record = playlist.progressMap[currentLiveId];
+    if (!initialResumeApplied && currentLiveId && engine && !engine.wantPlaying) {
       const range = engine.range();
-      if (resumeTimeFor(record, range ? range.end - range.start : 0) > 0) {
-        const start = { generation: engine, fromResume: true, record };
-        if (range) applyPendingStart(start);
-        else if (!pendingStart) pendingStart = start;
+      const startOrigin = range ? range.start : Math.max(0, -(engine.offset || 0));
+      if ((engine.time() - startOrigin) < 2) {
+        const record = playlist.progressMap[currentLiveId];
+        if (resumeTimeFor(record, range ? range.end - range.start : 0) > 0) {
+          const start = { generation: engine, fromResume: true, record };
+          if (range) applyPendingStart(start);
+          else if (!pendingStart) pendingStart = start;
+        }
       }
     }
   } catch (error) {
@@ -852,7 +872,8 @@ async function loadPlaylist({ showErrors = false } = {}) {
   }
 }
 
-async function load({ refresh = false, autoplay = false } = {}) {
+async function load({ refresh = false, autoplay = false, resumeAt = 0, relativeToRange = false } = {}) {
+  const gen = ++loadGeneration;
   /** @type {HTMLButtonElement} */ ($("refresh")).disabled = true;
   if (refresh) {
     autoRefreshFailedFor = "";
@@ -861,6 +882,7 @@ async function load({ refresh = false, autoplay = false } = {}) {
   }
   try {
     const result = await chrome.runtime.sendMessage({ type: "GET_PLAYER", id, refresh });
+    if (gen !== loadGeneration) return;
     if (!result?.ok) {
       const err = /** @type {Error & { reason?: string }} */ (new Error(result?.error || "无法读取课程，请从扩展面板重新打开播放器。"));
       if (result?.reason) err.reason = result.reason;
@@ -877,29 +899,32 @@ async function load({ refresh = false, autoplay = false } = {}) {
     $("course-title").textContent = result.courseTitle;
     document.title = `${result.courseTitle} · 专注看课`;
     playlist.updateHeading(result.lessonTitle || "");
-    if (refresh && autoplay) {
-      loadIntent = { liveId: currentLiveId, autoplay: true, resumeAt: engine?.time() || 0, relativeToRange: false };
+    const targetResume = resumeAt > 0 ? resumeAt : (refresh ? (engine?.time() || 0) : 0);
+    const targetRelative = resumeAt > 0 ? relativeToRange : false;
+    if (refresh && (autoplay || targetResume > 0)) {
+      loadIntent = { liveId: currentLiveId, autoplay, resumeAt: targetResume, relativeToRange: targetRelative };
     } else if (!refresh) {
       clearLoadIntent();
     }
-    loadPair({ preserve: refresh && samePair, autoplay });
+    loadPair({ preserve: refresh && samePair, resumeAt: targetResume, relativeToRange: targetRelative, autoplay });
     if (refresh) {
       message(result.notice || (autoplay ? "已更新视频源并恢复播放。" : "已更新视频源，请点击“播放”继续。若仍无法播放，请先刷新原回放页面并重新识别。"));
     }
     if (!refresh) void loadPlaylist();
   } catch (error) {
+    if (gen !== loadGeneration) return;
     if (!media.length) $("course-title").textContent = "课程回放";
     const reason = error?.reason || "";
     const actions = refresh
       ? buildFailureActions({
         reason,
-        onRetry: () => { void load({ refresh: true, autoplay }); },
+        onRetry: () => { void load({ refresh: true, autoplay, resumeAt, relativeToRange }); },
         onNext: nextLessonAction(currentLiveId)
       })
       : [];
     message(error.message, { actions });
   } finally {
-    /** @type {HTMLButtonElement} */ ($("refresh")).disabled = false;
+    if (gen === loadGeneration) /** @type {HTMLButtonElement} */ ($("refresh")).disabled = false;
   }
 }
 
@@ -926,6 +951,10 @@ timelineInput.addEventListener("change", () => { editingTimeline = false; playli
 timelineInput.addEventListener("blur", () => { if (editingTimeline) { editingTimeline = false; playlist.cancelCountdown(); engine?.seek(Number(timelineInput.value)); } });
 const offsetInput = /** @type {HTMLInputElement} */ ($("offset"));
 function applyOffsetInput() {
+  if (offsetInput.value.trim() === "") {
+    if (engine) offsetInput.value = String(engine.offset);
+    return false;
+  }
   if (!offsetInput.checkValidity()) return false;
   const value = Number(offsetInput.value);
   if (userTouchedOffset && engine && engine.offset === value) return true;
@@ -1034,9 +1063,9 @@ window.addEventListener("pagehide", () => {
   void persistProgress({ force: true });
   engine?.destroy();
   changingSources = true;
-  subtitles.forEach((control) => control.setSource(""));
+  subtitles.forEach((control) => control.destroy());
   updateCaptionPair(0, false);
   transcript.setTrack(null);
-  players.forEach((player) => player.destroy());
+  players.forEach((player) => player?.destroy());
 });
 void load();

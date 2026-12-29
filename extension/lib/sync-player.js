@@ -231,6 +231,7 @@ export class SyncPlayer {
       this.setTime(index, this.targetTimeFor(index, time));
       if (range && !this.isActiveAt(index, time)) {
         this.buffering.delete(index);
+        if (this.wantPlaying && !this.videos[index].paused) this.generation += 1;
         this.pauseElement(index);
       }
     });
@@ -394,12 +395,18 @@ export class SyncPlayer {
     const rejected = results.filter((result) => result.status === "rejected");
     if (rejected.length) {
       const reasons = rejected.map((result) => result.reason);
+      if (reasons.every((err) => err?.name === "AbortError")) {
+        this.emit();
+        return;
+      }
       const allNotAllowed = reasons.every((err) => err?.name === "NotAllowedError");
+      const recoverable = reasons.some((err) => err?.name === "NotSupportedError");
+      const wasPlaying = this.wantPlaying;
       this.pause();
       if (allNotAllowed) {
         this.onError("浏览器限制了自动播放，请点击“播放”继续。", { kind: "autoplay", name: "NotAllowedError" });
       } else {
-        this.onError("播放未开始，请再次点击“播放”；如果视频源已失效，请更新视频源。", { kind: "play", reasons });
+        this.onError("播放未开始，请再次点击“播放”；如果视频源已失效，请更新视频源。", { kind: "play", reasons, recoverable, wasPlaying });
       }
     }
     this.emit();

@@ -20,8 +20,8 @@ export async function readCourseSubtitles(mediaKey, frameUrl, observedUrl) {
   const videos = [...document.querySelectorAll("video")];
   const isMP4 = (value) => /\.mp4$/i.test(parse(value)?.pathname || "");
   const sources = (video) => {
-    const current = video.currentSrc || video.src;
-    return isMP4(current) ? [current] : [...video.querySelectorAll("source[src]")].map((node) => node.src);
+    const direct = [video.currentSrc, video.src].filter(isMP4);
+    return direct.length ? direct : [...video.querySelectorAll("source[src]")].map((node) => node.src);
   };
   const video = videos.find((element) => sources(element).some(matchesMedia));
   if (!video && ((videos.length && videos.every((element) => sources(element).some(isMP4))) ||

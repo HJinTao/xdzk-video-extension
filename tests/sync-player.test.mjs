@@ -460,3 +460,39 @@ test("SyncPlayer supports initial offset, resync force-seek and sleep-gap wake d
   engine.tick();
   assert.equal(wakeEvents.length, 1);
 });
+
+test("seeking past shorter stream end during pending play ignores AbortError, and NotSupportedError reports recoverable play failure", async (t) => {
+  const details = [];
+  const { videos, engine, errors } = setup({
+    onError: (msg, detail) => { errors.push(msg); details.push(detail); }
+  });
+  t.after(() => engine.destroy());
+  videos[1].duration = 60;
+  let rejectShort;
+  const origPause = videos[1].pause.bind(videos[1]);
+  videos[1].play = function() {
+    this.paused = false;
+    return new Promise((_, reject) => { rejectShort = reject; });
+  };
+  videos[1].pause = function() {
+    origPause();
+    rejectShort?.(Object.assign(new Error("aborted"), { name: "AbortError" }));
+  };
+  const playing = engine.play();
+  engine.seek(80);
+  await playing;
+  await flush();
+  assert.equal(errors.length, 0);
+  assert.equal(engine.wantPlaying, true);
+  assert.equal(videos[0].paused, false);
+
+  // NotSupportedError during play() reports recoverable play failure so player can auto-refresh.
+  engine.pause();
+  await flush();
+  videos[0].play = () => Promise.reject(Object.assign(new Error("no supported source"), { name: "NotSupportedError" }));
+  await engine.play();
+  await flush();
+  assert.equal(details.length, 1);
+  assert.equal(details[0].kind, "play");
+  assert.equal(details[0].recoverable, true);
+});

@@ -31,7 +31,9 @@ export function bindPairedSubtitles(videos, controls) {
         if (!(end > start)) continue;
         const twin = new VTTCue(start, end, cue.text);
         for (const prop of ["id", "vertical", "snapToLines", "line", "lineAlign", "position", "positionAlign", "size", "align", "region"]) {
-          if (cue[prop] !== undefined) twin[prop] = cue[prop];
+          if (cue[prop] !== undefined) {
+            try { twin[prop] = cue[prop]; } catch { /* Ignore non-standard cue property errors. */ }
+          }
         }
         target.addCue(twin);
       }

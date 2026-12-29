@@ -311,3 +311,47 @@ test("popup respects manual unwatched status via computeWatchStatus and reacts t
   dom2.window.dispatchEvent(new dom2.window.Event("pagehide"));
   assert.equal(listeners.size, 0);
 });
+
+test("popup drains storage.onChanged notifications that arrive while a scan is in flight", async (t) => {
+  const listeners = new Set();
+  const dom = new JSDOM(html, { url: popupSender.url, runScripts: "outside-only", pretendToBeVisual: true });
+  t.after(() => dom.window.close());
+  const fixture = createApi();
+  const controller = createController(fixture.api);
+  fixture.api.storage.onChanged = {
+    addListener(fn) { listeners.add(fn); },
+    removeListener(fn) { listeners.delete(fn); }
+  };
+  const origSet = fixture.api.storage.session.set.bind(fixture.api.storage.session);
+  fixture.api.storage.session.set = async (values) => {
+    await origSet(values);
+    const changes = Object.fromEntries(Object.keys(values).map((k) => [k, { newValue: values[k] }]));
+    for (const fn of listeners) fn(changes, "session");
+  };
+  let finishScan;
+  fixture.api.runtime.sendMessage = (message) => {
+    if (message.type === "SCAN_TAB") {
+      return new Promise((resolve) => {
+        finishScan = () => resolve({ ok: true, supported: true, tabId: 1, courseTitle: "课程录播", liveId: "", media: [], options: { saveAs: false } });
+      });
+    }
+    return controller.dispatch(message, popupSender);
+  };
+  fixture.api.scripting.executeScript = async () => [];
+  Object.assign(dom.window, { chrome: fixture.api, formatBytes, formatDuration, recordingInfo, bindSubtitles, bindPlaybackSpeed, computeWatchStatus, createLecturePlayer: createPlayerStub });
+  dom.window.HTMLMediaElement.prototype.play = () => Promise.resolve();
+  dom.window.HTMLMediaElement.prototype.pause = () => {};
+  dom.window.HTMLMediaElement.prototype.load = () => {};
+  dom.window.eval(code);
+
+  await until(() => typeof finishScan === "function");
+  // While initial scanPage is busy, webRequest captures a video and fires storage.onChanged.
+  // Even though scanPage returns a stale empty snapshot, pendingRefresh must drain and render the video!
+  await controller.recordResponse({
+    tabId: 1, frameId: 0, documentId: "doc-a", url: mediaUrl("CloudIPC-late-capture"), statusCode: 206,
+    responseHeaders: [{ name: "Content-Type", value: "video/mp4" }, { name: "Content-Range", value: "bytes 0-31/8192" }]
+  });
+  finishScan();
+  await until(() => dom.window.document.querySelectorAll(".media-card").length === 1);
+  assert.match(dom.window.document.querySelector(".media-card .file-size").textContent, /8 KB/);
+});
