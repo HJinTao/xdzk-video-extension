@@ -96,7 +96,7 @@
         if (message.type === "SAVE_PROGRESS") {
           const ratio = message.ended ? 1 : message.duration > 0 ? Math.min(1, message.time / message.duration) : 0;
           const prev = progress[message.liveId];
-          const status = message.ended || ratio >= 0.9 || prev?.status === "watched" ? "watched" : message.time >= 5 ? "watching" : "unwatched";
+          const status = message.ended || prev?.status === "watched" ? "watched" : message.time >= 5 ? "watching" : "unwatched";
           progress[message.liveId] = { liveId: message.liveId, courseKey: message.courseKey || "code:CS101", time: message.time, duration: message.duration, ratio, status, manual: false, updatedAt: Date.now() };
           return structuredClone({ ok: true, record: progress[message.liveId] });
         }

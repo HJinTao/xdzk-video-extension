@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 import { spawn, spawnSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { existsSync } from "node:fs";
+import { existsSync, rmSync } from "node:fs";
 import { mkdir, readdir, readFile, rename, rm, stat, unlink, writeFile } from "node:fs/promises";
 import { homedir, platform, tmpdir, cpus } from "node:os";
 import { basename, dirname, extname, join, resolve } from "node:path";
@@ -604,6 +604,39 @@ for item in job.cues {
 }
 `;
 
+let macSubCompilerPromise = null;
+
+async function ensureMacSubRenderer(workDir) {
+  const binPath = join(tmpdir(), "xdzk-sub-renderer-v1");
+  if (existsSync(binPath)) return binPath;
+  if (!macSubCompilerPromise) {
+    macSubCompilerPromise = (async () => {
+      if (existsSync(binPath)) return binPath;
+      const srcPath = join(workDir, `render-${randomUUID()}.swift`);
+      const tmpBin = `${binPath}.${process.pid}.${randomUUID()}.tmp`;
+      await writeFile(srcPath, MAC_SUB_RENDER_SWIFT, "utf8");
+      const compiled = spawnSync("/usr/bin/swiftc", ["-O", srcPath, "-o", tmpBin], { encoding: "utf8" });
+      if (compiled.status !== 0) {
+        await rm(tmpBin, { force: true });
+        throw new Error(`编译字幕渲染器失败：${compiled.stderr || "未知错误"}`);
+      }
+      try {
+        await rename(tmpBin, binPath);
+      } catch {
+        if (!existsSync(binPath)) {
+          await rm(tmpBin, { force: true });
+          throw new Error("安装字幕渲染器失败。");
+        }
+        await rm(tmpBin, { force: true });
+      }
+      return binPath;
+    })().finally(() => {
+      macSubCompilerPromise = null;
+    });
+  }
+  return macSubCompilerPromise;
+}
+
 async function buildMacSubtitleOverlay(cues, { layout = "side", preset = RESOLUTION_PRESETS["2k"], singleStream = false } = {}) {
   const workDir = join(tmpdir(), `xdzk-macsub-${randomUUID()}`);
   await mkdir(workDir, { recursive: true });
@@ -631,15 +664,12 @@ async function buildMacSubtitleOverlay(cues, { layout = "side", preset = RESOLUT
   if (boxW % 2 !== 0) boxW -= 1;
   if (boxH % 2 !== 0) boxH -= 1;
 
-  const binPath = join(tmpdir(), "xdzk-sub-renderer-v1");
-  if (!existsSync(binPath)) {
-    const srcPath = join(workDir, "render.swift");
-    await writeFile(srcPath, MAC_SUB_RENDER_SWIFT, "utf8");
-    const compiled = spawnSync("/usr/bin/swiftc", ["-O", srcPath, "-o", binPath], { encoding: "utf8" });
-    if (compiled.status !== 0) {
-      await rm(workDir, { recursive: true, force: true });
-      throw new Error(`编译字幕渲染器失败：${compiled.stderr || "未知错误"}`);
-    }
+  let binPath;
+  try {
+    binPath = await ensureMacSubRenderer(workDir);
+  } catch (err) {
+    await rm(workDir, { recursive: true, force: true });
+    throw err;
   }
 
   const blankFile = join(workDir, "blank.png");
@@ -1030,7 +1060,7 @@ export function buildFfmpegArgs({
 
   let finalVideoLabel = "[composed]";
   if (assSubtitlePath) {
-    const escapedAss = assSubtitlePath.replace(/\\/g, "/").replace(/:/g, "\\:").replace(/'/g, "\\'");
+    const escapedAss = assSubtitlePath.replace(/\\/g, "/").replace(/:/g, "\\:").replace(/'/g, "'\\\\\\''");
     filterParts.push(`[composed]ass=filename='${escapedAss}'[vout]`);
     finalVideoLabel = "[vout]";
   } else if (subOverlayInputIndex >= 0 && subtitleOverlay) {
@@ -1257,7 +1287,7 @@ export async function runCourseMerge(rawArgs = process.argv.slice(2)) {
     }
     for (const target of activeTemps) {
       try {
-        if (existsSync(target)) spawnSync("rm", ["-rf", target]);
+        if (existsSync(target)) rmSync(target, { recursive: true, force: true });
       } catch { /* Ignore cleanup failure. */ }
     }
     console.error(`\n收到 ${signal}，已中止合成并清理临时文件。`);
