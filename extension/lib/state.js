@@ -55,7 +55,7 @@ export function applySnapshot(state, snapshot, frame = {}, now = Date.now()) {
   const documentId = frame.documentId || "";
   const frameUrl = frame.url || snapshot.url || "";
   let changedDocument = previous && documentId && previous.documentId && previous.documentId !== documentId;
-  if (previous?.url && previous.url !== frameUrl) changedDocument = true;
+  if (previous?.url && previous.url.split("#")[0] !== frameUrl.split("#")[0]) changedDocument = true;
   if (changedDocument) {
     state.media = state.media.filter((item) => item.frameId !== frameId || (documentId && item.documentId === documentId));
   }
@@ -83,7 +83,7 @@ export function applySnapshot(state, snapshot, frame = {}, now = Date.now()) {
       url: item.url, source: "dom", frameId, frameUrl, documentId,
       videoIndex: Number.isInteger(item.videoIndex) ? item.videoIndex : undefined,
       width: Number(item.width) || undefined, height: Number(item.height) || undefined,
-      duration: Number.isFinite(item.duration) ? item.duration : undefined,
+      duration: Number.isFinite(item.duration) && item.duration > 0 ? item.duration : undefined,
       suggestedLabel: item.suggestedLabel || ""
     }, now);
   }

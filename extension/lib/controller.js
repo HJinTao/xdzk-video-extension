@@ -1,4 +1,4 @@
-import { downloadFilename, isCourseSubtitleUrl, isMediaUrl, isPlatformUrl, responseSize, sanitizeName, signatureTime } from "./media.js";
+import { downloadFilename, isCourseSubtitleUrl, isMediaUrl, isPlatformUrl, parseHttpUrl, responseSize, sanitizeName, signatureTime } from "./media.js";
 import { applySnapshot, emptyState, sortedMedia, upsertMedia } from "./state.js";
 import { readCourseSubtitles } from "./course-subtitles.js";
 import {
@@ -43,10 +43,19 @@ function createTaggedError(message, reason = "") {
 
 export function createController(api, { fetch: fetchImpl = globalThis.fetch } = {}) {
   const queues = new Map();
+  const playerQueues = new Map();
   let batchQueue = Promise.resolve();
   const closedTabs = new Set();
   const pendingSubtitles = new Map();
   const progressStore = createProgressStore(api.storage.local);
+
+  function enqueuePlayer(id, task) {
+    const previous = playerQueues.get(id) || Promise.resolve();
+    const operation = previous.catch(() => {}).then(task);
+    const pending = operation.finally(() => { if (playerQueues.get(id) === pending) playerQueues.delete(id); });
+    playerQueues.set(id, pending);
+    return pending;
+  }
 
   function enqueueBatch(task) {
     const operation = batchQueue.catch(() => {}).then(task);
@@ -239,7 +248,7 @@ export function createController(api, { fetch: fetchImpl = globalThis.fetch } = 
     await api.storage.session.set({ [key]: payload });
     try {
       const tab = await api.tabs.create({ url: `${api.runtime.getURL("player.html")}?id=${id}` });
-      await api.storage.session.set({ [key]: { ...payload, playerTabId: tab?.id } });
+      await updatePlayer(id, (latest) => ({ ...latest, playerTabId: tab?.id }), { allowMissing: true });
     } catch {
       await api.storage.session.remove(key);
       throw new Error("无法打开同步播放器，请重试。");
@@ -253,6 +262,20 @@ export function createController(api, { fetch: fetchImpl = globalThis.fetch } = 
     const payload = (await api.storage.session.get(key))[key];
     if (!payload) throw new Error("本次播放记录已清除，请回到回放页面重新打开同步播放。");
     return payload;
+  }
+
+  async function updatePlayer(id, updater, { allowMissing = false } = {}) {
+    return enqueuePlayer(id, async () => {
+      const key = `player:${id}`;
+      const latest = (await api.storage.session.get(key))[key];
+      if (!latest) {
+        if (allowMissing) return null;
+        throw new Error("本次播放记录已清除，请回到回放页面重新打开同步播放。");
+      }
+      const next = updater(latest);
+      if (next) await api.storage.session.set({ [key]: next });
+      return next || latest;
+    });
   }
 
   async function runPlatformTask(tabId, sourceOrigin, injectedFunc, args, fallbackTask) {
@@ -298,7 +321,7 @@ export function createController(api, { fetch: fetchImpl = globalThis.fetch } = 
         credentials: "include",
         ...(signal ? { signal } : {})
       });
-      if (response.status === 401 || response.status === 403) {
+      if (response.status === 401 || response.status === 403 || /passport2\.chaoxing\.com|ids\.xidian\.edu\.cn/i.test(response.url || "")) {
         return { ok: false, reason: "login", error: "西电智课登录已过期，请重新登录后更新视频源。" };
       }
       if (!response.ok) return { ok: false, reason: "network", error: `学校服务暂时不可用（HTTP ${response.status}），请检查网络后重试。` };
@@ -351,14 +374,17 @@ export function createController(api, { fetch: fetchImpl = globalThis.fetch } = 
     const currentLesson = parsed.lessons.find((lesson) => lesson.liveId === liveId);
     const courseTitle = parsed.courseTitle || payload.courseTitle || "课程录播";
     if (fromPlayer) {
-      const updated = {
-        ...payload,
-        courseKey: parsed.courseKey,
-        courseTitle,
-        lessonTitle: currentLesson?.title || payload.lessonTitle || "",
-        lessons: parsed.lessons
-      };
-      await api.storage.session.set({ [`player:${message.id}`]: updated });
+      await updatePlayer(message.id, (latest) => {
+        const latestLiveId = String(latest.currentLiveId || latest.liveId || "");
+        const latestLesson = parsed.lessons.find((lesson) => lesson.liveId === latestLiveId);
+        return {
+          ...latest,
+          courseKey: parsed.courseKey,
+          courseTitle: parsed.courseTitle || latest.courseTitle || "课程录播",
+          lessonTitle: latestLesson?.title || latest.lessonTitle || "",
+          lessons: parsed.lessons
+        };
+      }, { allowMissing: true });
     }
     return {
       ok: true,
@@ -464,6 +490,17 @@ export function createController(api, { fetch: fetchImpl = globalThis.fetch } = 
   async function advanceBatchCore() {
     const batch = await readBatch();
     if (!batch || batch.state !== "running") return batch;
+
+    // Recover any lesson left in "resolving" by a service-worker termination mid-fetch.
+    let recovered = false;
+    for (const item of batch.items) {
+      if (item.status === "resolving") {
+        item.status = "queued";
+        item.error = "";
+        recovered = true;
+      }
+    }
+    if (recovered) await saveBatch(batch);
 
     for (let guard = 0; guard < batch.items.length + 2; guard += 1) {
       const active = batch.items.find((item) => item.status === "downloading");
@@ -648,9 +685,9 @@ export function createController(api, { fetch: fetchImpl = globalThis.fetch } = 
       }
 
       const tabState = Number.isInteger(message.tabId) ? await enqueue(message.tabId, () => read(message.tabId)) : null;
-      const customTitle = typeof message.courseTitle === "string" && message.courseTitle.trim()
-        ? message.courseTitle.trim()
-        : (tabState?.titleOverride || playlist.courseTitle || "课程录播");
+      const requestedTitle = typeof message.courseTitle === "string" ? message.courseTitle.trim() : "";
+      const explicitTitle = requestedTitle && requestedTitle !== "课程录播" ? requestedTitle : "";
+      const customTitle = explicitTitle || tabState?.titleOverride || playlist.courseTitle || requestedTitle || "课程录播";
       const safeTitle = sanitizeName(customTitle, "课程录播", 60);
       const totalCourseLessons = playlist.lessons.length;
 
@@ -815,7 +852,7 @@ export function createController(api, { fetch: fetchImpl = globalThis.fetch } = 
       if (action === "retry_failed") {
         let resetCount = 0;
         for (const item of current.items) {
-          if (item.status === "failed" || item.status === "canceled") {
+          if (item.status === "failed" || item.status === "canceled" || item.status === "resolving") {
             item.status = "queued";
             item.error = "";
             item.downloads = [];
@@ -872,7 +909,7 @@ export function createController(api, { fetch: fetchImpl = globalThis.fetch } = 
     });
   }
 
-  async function loadLesson(id, liveId) {
+  async function loadLesson(id, liveId, { preserveLabels = false } = {}) {
     const targetId = String(liveId || "");
     if (!/^\d{1,20}$/.test(targetId)) throw createTaggedError("课次编号无效。", "invalid");
     const payload = await readPlayer(id);
@@ -880,21 +917,41 @@ export function createController(api, { fetch: fetchImpl = globalThis.fetch } = 
     if (!raw?.ok) throw createTaggedError(raw?.error || "加载课次视频失败，请重试。", raw?.reason || "network");
     const parsed = parsePlayVideoHtml(raw.html, targetId);
     if (!parsed.ok) throw createTaggedError(parsed.error, parsed.reason);
-    const lesson = payload.lessons?.find((item) => item.liveId === targetId);
-    const lessonTitle = lesson?.title || "";
-    const updated = {
-      ...payload,
-      currentLiveId: targetId,
-      lessonTitle,
-      media: parsed.media
-    };
-    await api.storage.session.set({ [`player:${id}`]: updated });
+    const updated = await updatePlayer(id, (latest) => {
+      // Do not clobber a newer lesson switch if a background auto-refresh finishes late.
+      if (preserveLabels && latest.currentLiveId && latest.currentLiveId !== targetId) return null;
+      const lesson = latest.lessons?.find((item) => item.liveId === targetId);
+      const lessonTitle = lesson?.title || (preserveLabels ? latest.lessonTitle || "" : "");
+      const media = preserveLabels
+        ? parsed.media.map((item) => {
+          const existing = latest.media?.find((old) => old.key === item.key);
+          return existing?.label ? { ...item, label: existing.label } : item;
+        })
+        : parsed.media;
+      return {
+        ...latest,
+        currentLiveId: targetId,
+        lessonTitle,
+        media
+      };
+    });
+    if (preserveLabels && updated.currentLiveId && updated.currentLiveId !== targetId) {
+      return {
+        ok: true,
+        courseKey: updated.courseKey || "",
+        courseTitle: updated.courseTitle,
+        lessonTitle: updated.lessonTitle || "",
+        currentLiveId: updated.currentLiveId,
+        media: updated.media
+      };
+    }
     return {
       ok: true,
+      courseKey: updated.courseKey || "",
       courseTitle: updated.courseTitle,
-      lessonTitle,
+      lessonTitle: updated.lessonTitle || "",
       currentLiveId: targetId,
-      media: parsed.media
+      media: updated.media
     };
   }
 
@@ -910,50 +967,42 @@ export function createController(api, { fetch: fetchImpl = globalThis.fetch } = 
       const previousSig = maxSignature(payload.media);
       const latest = currentLiveId && currentLiveId !== payload.liveId ? null : await view(payload.sourceTabId);
       const sameLesson = !currentLiveId || !latest?.liveId || latest.liveId === currentLiveId;
-      const latestHasFresher = !!(latest?.supported && sameLesson && latest.media.length >= 1 && (maxSignature(latest.media) > previousSig || latest.media.length > payload.media.length));
+      const hasFresherSig = !!(latest?.supported && sameLesson && latest.media.length >= 1 && maxSignature(latest.media) > previousSig);
+      const hasMoreStreams = !auto && !!(latest?.supported && sameLesson && latest.media.length > payload.media.length);
+      const latestHasFresher = hasFresherSig || hasMoreStreams;
 
       if (latestHasFresher) {
-        payload = {
-          ...payload,
+        payload = await updatePlayer(id, (current) => ({
+          ...current,
           courseTitle: latest.courseTitle,
           media: latest.media,
-          liveId: latest.liveId || payload.liveId,
-          currentLiveId: latest.liveId || payload.currentLiveId,
-          sourceOrigin: latest.sourceOrigin || payload.sourceOrigin
-        };
-        await api.storage.session.set({ [`player:${id}`]: payload });
+          liveId: latest.liveId || current.liveId,
+          currentLiveId: latest.liveId || current.currentLiveId,
+          sourceOrigin: latest.sourceOrigin || current.sourceOrigin
+        }));
       } else if (currentLiveId) {
         try {
-          const refreshed = await loadLesson(id, currentLiveId);
-          // Preserve custom channel labels if the camera keys match.
-          const mergedMedia = refreshed.media.map((item) => {
-            const existing = payload.media.find((old) => old.key === item.key);
-            return existing?.label ? { ...item, label: existing.label } : item;
-          });
-          payload = { ...payload, currentLiveId, lessonTitle: refreshed.lessonTitle || payload.lessonTitle || "", media: mergedMedia };
-          await api.storage.session.set({ [`player:${id}`]: payload });
+          const refreshed = await loadLesson(id, currentLiveId, { preserveLabels: true });
           return {
             ok: true,
-            courseKey: payload.courseKey || "",
-            courseTitle: payload.courseTitle,
-            lessonTitle: payload.lessonTitle || "",
+            courseKey: refreshed.courseKey || "",
+            courseTitle: refreshed.courseTitle,
+            lessonTitle: refreshed.lessonTitle || "",
             currentLiveId,
-            media: mergedMedia,
+            media: refreshed.media,
             prefs: await progressStore.getPrefs(),
             notice: ""
           };
         } catch (error) {
           if (auto) throw error;
-          if (latest?.supported && latest.media.length >= 1) {
-            payload = { ...payload, courseTitle: latest.courseTitle, media: latest.media };
-            await api.storage.session.set({ [`player:${id}`]: payload });
+          if (latest?.supported && sameLesson && latest.media.length >= 1) {
+            payload = await updatePlayer(id, (current) => ({ ...current, courseTitle: latest.courseTitle, media: latest.media }));
           } else {
             notice = error?.message || "原回放页已关闭或尚未识别到可用视频，当前保留上次的视频源。";
           }
         }
-      } else if (latest?.supported && latest.media.length >= 1) {
-        payload = { ...payload, courseTitle: latest.courseTitle, media: latest.media };
-        await api.storage.session.set({ [`player:${id}`]: payload });
+      } else if (latest?.supported && sameLesson && latest.media.length >= 1) {
+        payload = await updatePlayer(id, (current) => ({ ...current, courseTitle: latest.courseTitle, media: latest.media }));
       } else {
         if (auto) throw createTaggedError("原回放页已关闭，无法自动续签视频源。请重新打开原回放页面并重新识别。", "missing");
         notice = "原回放页已关闭或尚未识别到可用视频，当前保留上次的视频源。";
@@ -988,7 +1037,7 @@ export function createController(api, { fetch: fetchImpl = globalThis.fetch } = 
       await tabFor(tabId);
       const state = source.sourceTabId !== undefined ? await enqueue(tabId, () => read(tabId)) : source;
       const frame = state.frames[item.frameId ?? 0];
-      const observedUrl = frame?.documentId === item.documentId ? frame?.subtitleUrl : "";
+      const observedUrl = (frame?.documentId || "") === (item.documentId || "") ? frame?.subtitleUrl : "";
       const [injection] = await api.scripting.executeScript({ target, func: readCourseSubtitles, args: [item.key, item.frameUrl || "", observedUrl || ""] });
       result = injection?.result;
     } catch { /* The source tab or iframe may have closed. */ }
@@ -1075,7 +1124,7 @@ export function createController(api, { fetch: fetchImpl = globalThis.fetch } = 
     const subtitle = details.method === "GET" && isCourseSubtitleUrl(details.url);
     if (!subtitle && !isMediaUrl(details.url)) return;
     const contentType = details.responseHeaders?.find((header) => header.name.toLowerCase() === "content-type")?.value || "";
-    if (!subtitle && contentType && !/^(video\/mp4|application\/octet-stream)(?:;|$)/i.test(contentType.trim())) return;
+    if (!subtitle && contentType && !/^(?:video\/(?:mp4|x-mp4)|application\/(?:octet-stream|mp4)|binary\/octet-stream)(?:;|$)/i.test(contentType.trim())) return;
     // Do not collect a matching video embedded on an unrelated website.
     try { await tabFor(details.tabId); } catch { return; }
     await enqueue(details.tabId, async () => {
@@ -1083,8 +1132,8 @@ export function createController(api, { fetch: fetchImpl = globalThis.fetch } = 
       const frame = state.frames[details.frameId];
       if (frame?.documentId && details.documentId && frame.documentId !== details.documentId) return;
       if (subtitle) {
-        const lesson = frame?.url && new URL(frame.url).searchParams.get("workDetailId");
-        if (lesson && new URL(details.url).searchParams.get("workDetailId") !== lesson) return;
+        const lesson = parseHttpUrl(frame?.url)?.searchParams.get("workDetailId");
+        if (lesson && parseHttpUrl(details.url)?.searchParams.get("workDetailId") !== lesson) return;
         const nextDocumentId = details.documentId || frame?.documentId;
         if (frame?.subtitleUrl === details.url && frame?.documentId === nextDocumentId) return;
         state.frames[details.frameId] = { ...frame, documentId: nextDocumentId, subtitleUrl: details.url };
@@ -1103,7 +1152,12 @@ export function createController(api, { fetch: fetchImpl = globalThis.fetch } = 
     if (changeInfo.status === "loading" || changeInfo.url) {
       await enqueue(tabId, async () => {
         const existing = (await api.storage.session.get(storageKey(tabId)))[storageKey(tabId)];
-        if (existing) await save(emptyState(tabId));
+        if (!existing) return;
+        if (changeInfo.status !== "loading" && changeInfo.url) {
+          const prevUrl = existing.frames?.[0]?.url || "";
+          if (prevUrl && prevUrl.split("#")[0] === changeInfo.url.split("#")[0]) return;
+        }
+        await save(emptyState(tabId));
       });
     }
   }

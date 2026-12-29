@@ -63,3 +63,62 @@ test("caches course pageText after first match so playback DOM mutations do not 
   assert.equal(innerTextReads, 2, "explicit forced rescan refreshes pageText");
   dom.window.close();
 });
+
+test("survives transient sendMessage failures and cleans up invalidated contexts for reinjection", async () => {
+  const { dom, messages } = page(`<body><video src="${mediaUrl()}"></video></body>`);
+  let failOnce = true;
+  dom.window.chrome = {
+    runtime: {
+      id: "test-extension",
+      async sendMessage(message) {
+        if (failOnce) {
+          failOnce = false;
+          throw new Error("Service worker restarting");
+        }
+        messages.push(message);
+        return { ok: true };
+      }
+    }
+  };
+  await dom.window.eval(code);
+  assert.equal(messages.length, 0);
+
+  // Subsequent forced rescan succeeds because transient error did not permanently disconnect.
+  const res = await dom.window.eval(code);
+  assert.equal(res.ok, true);
+  assert.equal(messages.length, 1);
+  assert.equal(messages[0].snapshot.media.length, 1);
+
+  // When runtime.id disappears (extension reloaded), cleanup removes globalThis.__xdzkRecorderV1.
+  dom.window.chrome.runtime.id = undefined;
+  dom.window.chrome.runtime.sendMessage = async () => { throw new Error("Extension context invalidated."); };
+  const failed = await dom.window.eval(code);
+  assert.equal(failed.ok, false);
+  assert.equal(dom.window.__xdzkRecorderV1, undefined);
+  dom.window.close();
+});
+
+test("recovers attribute src when currentSrc is blob and extracts playVideo2Keda infostr streams", async () => {
+  const ppt = mediaUrl("CloudIPC-info-ppt", 1700000800);
+  const cam = mediaUrl("CloudIPC-info-cam", 1700000800);
+  const encoded = encodeURIComponent(JSON.stringify({ videoPath: { pptVideo: ppt, teacherTrack: cam } }));
+  const { dom, messages } = page(`<body><video></video><script>var infostr = "${encoded}";</script></body>`);
+  await dom.window.eval(code);
+  assert.deepEqual(Array.from(messages[0].snapshot.media, (m) => [m.url, m.suggestedLabel]), [
+    [ppt, "课件"],
+    [cam, "教室"]
+  ]);
+  dom.window.close();
+
+  // If video.currentSrc is blob: while src attribute holds the real MP4 URL, recover the MP4 URL.
+  const dom2 = new JSDOM(`<body><video src="${ppt}"></video><script>var infostr = "${encoded}";</script></body>`, { url: pageUrl, runScripts: "outside-only" });
+  const msgs2 = [];
+  dom2.window.chrome = { runtime: { id: "test-extension", async sendMessage(m) { msgs2.push(m); return { ok: true }; } } };
+  dom2.window.performance.getEntriesByType = () => [];
+  Object.defineProperty(dom2.window.document.querySelector("video"), "currentSrc", { get: () => "blob:https://newes.chaoxing.com/abc" });
+  await dom2.window.eval(code);
+  assert.equal(msgs2[0].snapshot.media.length, 2);
+  assert.equal(msgs2[0].snapshot.media[0].url, ppt);
+  assert.equal(msgs2[0].snapshot.media[1].url, cam);
+  dom2.window.close();
+});

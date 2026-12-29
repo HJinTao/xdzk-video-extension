@@ -250,3 +250,24 @@ test("prunes expired player session records when opening a new player", async ()
   assert.equal(session[`player:${staleId}`], undefined);
   assert.ok(session[`player:${freshId}`]);
 });
+
+test("tabUpdated preserves captured media on hash-only URL updates and recordResponse accepts MP4 MIME variants", async () => {
+  const { api } = createApi();
+  const controller = createController(api);
+  await controller.dispatch({ type: "PAGE_SNAPSHOT", snapshot }, pageSender);
+  await controller.tabUpdated(1, { url: `${pageSender.url}#t=42` });
+  let state = await controller.dispatch({ type: "GET_STATE", tabId: 1 }, popupSender);
+  assert.equal(state.media.length, 2, "hash-only URL update must not wipe captured media");
+
+  await controller.recordResponse({
+    ...response("CloudIPC-demo-x"),
+    responseHeaders: [{ name: "Content-Type", value: "video/x-mp4" }, { name: "Content-Range", value: "bytes 0-31/9999" }]
+  });
+  state = await controller.dispatch({ type: "GET_STATE", tabId: 1 }, popupSender);
+  assert.equal(state.media.length, 3);
+
+  // Real navigation to a different URL still clears state.
+  await controller.tabUpdated(1, { url: pageSender.url.replace("liveId=100", "liveId=200") });
+  state = await controller.dispatch({ type: "GET_STATE", tabId: 1 }, popupSender);
+  assert.equal(state.media.length, 0);
+});

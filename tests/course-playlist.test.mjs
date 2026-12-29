@@ -488,3 +488,110 @@ test("source recovery state machine handles concurrent errors, bounded delayed r
   assert.equal(mediaActions.length, 1);
   assert.equal(mediaActions[0].label, "重试当前节");
 });
+
+test("parsePlayVideoHtml extracts valid infostr even when scripts mention login/generating keywords and handles flexible formats", () => {
+  const ppt = mediaUrl("CloudIPC-ppt-flex", 1700001111);
+  const cam = mediaUrl("CloudIPC-cam-flex", 1700001111);
+  const encoded = encodeURIComponent(JSON.stringify({ videoPath: { pptVideo: ppt, teacherTrack: cam } }));
+  // Valid page whose inline JS contains login/generating/permission error handlers.
+  const htmlWithErrorTemplates = `
+    <html><body>
+    <a href="https://passport2.chaoxing.com/logout">退出</a>
+    <script>
+      if (!ok) alert("请先登录");
+      var tip = "视频回看生成中";
+      var deny = "没有权限";
+      var infostr = "${encoded}";
+    </script></body></html>`;
+  const parsed = parsePlayVideoHtml(htmlWithErrorTemplates, "555");
+  assert.equal(parsed.ok, true);
+  assert.equal(parsed.media.length, 2);
+  assert.equal(parsed.media[0].url, ppt);
+  assert.equal(parsed.media[1].url, cam);
+
+  // Single-quoted infostr without var, protocol-relative URL, and teacherFull fallback.
+  const protoRel = ppt.replace(/^https:/, "");
+  const rawJson = JSON.stringify({ videoPath: { pptVideo: protoRel, teacherFull: cam } });
+  const parsedSingle = parsePlayVideoHtml(`<script>window.infostr = '${rawJson}';</script>`, "556");
+  assert.equal(parsedSingle.ok, true);
+  assert.equal(parsedSingle.media[0].url, ppt);
+  assert.equal(parsedSingle.media[1].url, cam);
+
+  // Escaped JSON string and raw nested object literal without trailing semicolon.
+  const escapedStr = JSON.stringify(rawJson);
+  assert.equal(parsePlayVideoHtml(`<script>var infostr = ${escapedStr};</script>`, "557").media.length, 2);
+  assert.equal(parsePlayVideoHtml(`<script>var infostr = ${rawJson}\nconsole.log(1);</script>`, "558").media.length, 2);
+
+  // Case-insensitive liveId extraction and single-stream resolveAudioPref clamping.
+  assert.equal(extractLiveId("https://newes.chaoxing.com/xidianpj/live/viewNewCourseLive1?liveid=98765"), "98765");
+  assert.equal(resolveAudioPref({ audio: { mode: "channel", index: 1 } }, "", [{ label: "画面 1" }]), 0);
+});
+
+test("concurrent GET_PLAYLIST does not clobber LOAD_LESSON media and manual refresh guards sameLesson on fallback", async () => {
+  const { api, createdTabs, session } = createApi({
+    url: "http://newes.chaoxing.com/xidianpj/live/viewNewCourseLive1?isStudent=1&liveId=100"
+  });
+  let resolvePlaylist;
+  let lessonHtmlFail = false;
+  const ppt102 = mediaUrl("CloudIPC-102-ppt", 1700009000);
+  const cam102 = mediaUrl("CloudIPC-102-cam", 1700009000);
+  const encoded102 = encodeURIComponent(JSON.stringify({ videoPath: { pptVideo: ppt102, teacherTrack: cam102 } }));
+
+  api.scripting.executeScript = async ({ func, args }) => {
+    if (func.name === "fetchCoursePlaylistInPage") {
+      return new Promise((resolve) => {
+        resolvePlaylist = () => resolve([{
+          result: {
+            ok: true,
+            items: [
+              { id: 100, courseCode: "CS101", courseName: "数据库系统", days: 1, jie: "1-2", startTime: { time: 1700000000000 }, endTime: { time: 1700003600000 } },
+              { id: 102, courseCode: "CS101", courseName: "数据库系统", days: 1, jie: "3-4", startTime: { time: 1700007200000 }, endTime: { time: 1700010800000 } }
+            ]
+          }
+        }]);
+      });
+    }
+    if (func.name === "fetchLessonPageInPage") {
+      if (lessonHtmlFail) return [{ result: { ok: false, reason: "network", error: "网络异常" } }];
+      assert.equal(args[0], "102");
+      return [{ result: { ok: true, html: `<script>var infostr = "${encoded102}";</script>` } }];
+    }
+    return [];
+  };
+
+  const controller = createController(api);
+  await controller.dispatch({
+    type: "PAGE_SNAPSHOT",
+    snapshot: { ...snapshot, url: "http://newes.chaoxing.com/xidianpj/live/viewNewCourseLive1?isStudent=1&liveId=100" }
+  }, { ...pageSender, url: "http://newes.chaoxing.com/xidianpj/live/viewNewCourseLive1?isStudent=1&liveId=100" });
+  await controller.dispatch({ type: "OPEN_PLAYER", tabId: 1 }, popupSender);
+  const playerId = new URL(createdTabs[0].url).searchParams.get("id");
+  const playerSender = { id: "test-extension", url: createdTabs[0].url };
+
+  // Start slow GET_PLAYLIST, switch to lesson 102 while it is in flight, then finish GET_PLAYLIST.
+  const playlistPromise = controller.dispatch({ type: "GET_PLAYLIST", id: playerId }, playerSender);
+  await controller.dispatch({ type: "LOAD_LESSON", id: playerId, liveId: "102" }, playerSender);
+  resolvePlaylist();
+  await playlistPromise;
+
+  const stored = session[`player:${playerId}`];
+  assert.equal(stored.currentLiveId, "102", "late GET_PLAYLIST must not overwrite currentLiveId");
+  assert.equal(stored.media[0].url, ppt102, "late GET_PLAYLIST must not overwrite refreshed media");
+  assert.equal(stored.courseKey, "code:CS101", "GET_PLAYLIST metadata is still merged");
+  assert.equal(stored.playerTabId, createdTabs[0].id, "playerTabId is preserved");
+
+  // Manual refresh when source tab navigated to another lesson (200) and loadLesson fails must NOT replace media with lesson 200.
+  await controller.dispatch({
+    type: "PAGE_SNAPSHOT",
+    snapshot: {
+      ...snapshot,
+      url: "http://newes.chaoxing.com/xidianpj/live/viewNewCourseLive1?isStudent=1&liveId=200",
+      media: [{ url: mediaUrl("CloudIPC-200-a", 1700009999), videoIndex: 0 }]
+    }
+  }, { ...pageSender, documentId: "doc-200", url: "http://newes.chaoxing.com/xidianpj/live/viewNewCourseLive1?isStudent=1&liveId=200" });
+  session[`player:${playerId}`].liveId = "102";
+  lessonHtmlFail = true;
+  const manual = await controller.dispatch({ type: "GET_PLAYER", id: playerId, refresh: true, auto: false }, playerSender);
+  assert.equal(manual.media[0].url, ppt102, "failed manual refresh must not pull a different lesson from source tab");
+  assert.match(manual.notice, /网络异常/);
+});

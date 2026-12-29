@@ -265,3 +265,38 @@ test("popup course tab displays playlist lessons, starts batch queue and copies 
   assert.deepEqual(mergedManifest.lessons.map((l) => l.index), [3, 5, 6]);
   assert.equal(mergedManifest.lessons[1].title, "第 5 节（更新）");
 });
+
+test("course batch queue recovers orphaned resolving lessons after service-worker restart and ignores default placeholder course title", async () => {
+  const { api, session, downloadCalls, jobs } = createApi({ url: "http://newes.chaoxing.com/xidianpj/frontLive/playVideo2Keda?liveId=101" });
+  api.scripting.executeScript = async ({ func, args }) => {
+    if (func.name === "fetchCoursePlaylistInPage") return [{ result: { ok: true, items: sampleLessonsRaw.slice(0, 2) } }];
+    if (func.name === "fetchLessonPageInPage") return [{ result: { ok: true, html: makePlayVideoHtml(args[0]) } }];
+    return [{ result: { failed: false } }];
+  };
+  const controller = createController(api);
+  await controller.dispatch({
+    type: "PAGE_SNAPSHOT",
+    snapshot: { ...snapshot, pageText: "", headings: [], title: "课程回放", url: "http://newes.chaoxing.com/xidianpj/frontLive/playVideo2Keda?liveId=101" }
+  }, pageSender);
+
+  // Passing placeholder "课程录播" falls back to real playlist.courseTitle ("微机原理与系统设计").
+  const started = await controller.dispatch({
+    type: "START_COURSE_BATCH",
+    tabId: 1,
+    liveIds: ["101", "102"],
+    includeSubtitles: false,
+    courseTitle: "课程录播"
+  }, popupSender);
+  assert.equal(started.batch.courseTitle, "微机原理与系统设计");
+  assert.match(downloadCalls[0].filename, /^西电智课\/微机原理与系统设计\//);
+
+  // Simulate a service-worker crash leaving lesson 102 stuck in "resolving" while lesson 101 is complete.
+  jobs.get(1).state = "complete";
+  jobs.get(2).state = "complete";
+  session["batch:course"].items[0].status = "complete";
+  session["batch:course"].items[1].status = "resolving";
+  const restarted = createController(api);
+  const resumed = await restarted.dispatch({ type: "GET_COURSE_BATCH" }, popupSender);
+  assert.equal(resumed.batch.state, "running");
+  assert.equal(resumed.batch.items[1].status, "downloading", "orphaned resolving lesson must be recovered instead of skipped");
+});
